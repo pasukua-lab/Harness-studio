@@ -1,0 +1,36 @@
+# Dependencies & build outputs
+node_modules/
+build/
+dist/
+coverage/
+
+# OS & logs
+.DS_Store
+*.log
+
+# Environment & secrets (allow .env.example only)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.secret*
+*.token*
+*credentials*
+*oauth*
+.npmrc
+.yarnrc*
+
+# Local CLI auth directories
+.codex/
+.claude/
+.gemini/
+
+# Local harness runtime state & sandbox files
+sandbox/
+.harness-cache/
+.harness-transcripts/
+*.transcript*
+.user-data/

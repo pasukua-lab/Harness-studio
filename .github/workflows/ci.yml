@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build & Offline Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Production bundle build
+        run: npm run build
+
+      - name: Offline unit tests & CLI smoke check (zero live LLM calls)
+        run: |
+          npx tsx --test src/harness/harness.test.ts
+          npm run harness -- --help
+
+      - name: Upload build output (1-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-studio-dist
+          path: dist/
+          retention-days: 1

@@ -1,0 +1,240 @@
+import 'dotenv/config';
+import express from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import {
+  getConfiguredKeyStatus,
+  loadHarnessConfig,
+  MODEL_PRESETS,
+  sanitizeModelConfig,
+} from './src/harness/config.js';
+import { buildFreeHandSystemPrompt, STRUCTURED_SYSTEM_PROMPT } from './src/harness/prompts.js';
+import { detectCliSubscriptions } from './src/harness/providers/cliSubscription.js';
+import { classifyTaskRoute, runHybridTask } from './src/harness/router.js';
+import { SandboxWorkspace } from './src/harness/sandbox.js';
+import { redactSecrets } from './src/harness/security.js';
+import type { ModelEndpointConfig, RoutingPreference } from './src/harness/types.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function isStrictByokActive(): boolean {
+  if (process.env.STRICT_BYOK === 'true') return true;
+  if (process.env.NODE_ENV === 'production' && process.env.STRICT_BYOK !== 'false') {
+    return true;
+  }
+  return false;
+}
+
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
+
+  app.use(express.json({ limit: '1mb' }));
+
+  const config = loadHarnessConfig();
+  const sandbox = new SandboxWorkspace(config.sandboxDir);
+
+  app.get('/api/config', async (_req, res) => {
+    const currentConfig = loadHarnessConfig();
+    const freehandPrompt = buildFreeHandSystemPrompt(currentConfig.sandboxDir, '');
+    const freehandWordCount = freehandPrompt.trim().split(/\s+/).length;
+    const cliSessions = await detectCliSubscriptions();
+
+    res.json({
+      sandboxDir: currentConfig.sandboxDir,
+      maxRetries: currentConfig.maxRetries,
+      freehandMaxSteps: currentConfig.freehandMaxSteps,
+      structuredMaxSteps: currentConfig.structuredMaxSteps,
+      compactionThresholdTokens: currentConfig.compactionThresholdTokens,
+      frontierModel: currentConfig.frontierModel,
+      structuredModel: currentConfig.structuredModel,
+      presets: MODEL_PRESETS,
+      keyStatus: getConfiguredKeyStatus(),
+      cliSessions,
+      strictByok: isStrictByokActive(),
+      prompts: {
+        freehandWordCount,
+        freehandPrompt,
+        structuredPrompt: STRUCTURED_SYSTEM_PROMPT,
+      },
+    });
+  });
+
+  app.get('/api/auth/cli-status', async (_req, res) => {
+    const cliSessions = await detectCliSubscriptions();
+    res.json({ cliSessions });
+  });
+
+  app.post('/api/route/preview', (req, res) => {
+    const task = typeof req.body?.task === 'string' ? req.body.task : '';
+    const prefRaw = req.body?.preference;
+    const preference: RoutingPreference =
+      prefRaw === 'freehand' || prefRaw === 'structured' ? prefRaw : 'auto';
+    const decision = classifyTaskRoute(task, preference);
+    res.json(decision);
+  });
+
+  app.get('/api/sandbox/files', (_req, res) => {
+    try {
+      sandbox.ensureInitialized();
+      res.json({
+        rootDir: sandbox.rootDir,
+        files: sandbox.listFiles(),
+        history: sandbox.readHistory(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to list sandbox files',
+      });
+    }
+  });
+
+  app.get('/api/sandbox/file', (req, res) => {
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!relPath) {
+      res.status(400).json({ error: 'Missing path query parameter' });
+      return;
+    }
+    try {
+      const content = sandbox.readFile(relPath);
+      res.json({ path: relPath, content });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Failed to read file',
+      });
+    }
+  });
+
+  app.put('/api/sandbox/history', (req, res) => {
+    const content = typeof req.body?.content === 'string' ? req.body.content : null;
+    if (content === null) {
+      res.status(400).json({ error: 'Missing string content in request body' });
+      return;
+    }
+    try {
+      sandbox.writeHistory(content);
+      res.json({ ok: true, content });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to update history.md',
+      });
+    }
+  });
+
+  app.post('/api/sandbox/reset', (_req, res) => {
+    try {
+      sandbox.resetToStarter();
+      res.json({
+        ok: true,
+        files: sandbox.listFiles(),
+        history: sandbox.readHistory(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to reset sandbox',
+      });
+    }
+  });
+
+  app.post('/api/harness/run', async (req, res) => {
+    const task = typeof req.body?.task === 'string' ? req.body.task.trim() : '';
+    if (!task) {
+      res.status(400).json({ error: 'Task prompt is required' });
+      return;
+    }
+
+    const prefRaw = req.body?.preference;
+    const preference: RoutingPreference =
+      prefRaw === 'freehand' || prefRaw === 'structured' ? prefRaw : 'auto';
+    const maxRetries =
+      typeof req.body?.maxRetries === 'number' ? req.body.maxRetries : undefined;
+
+    const currentConfig = loadHarnessConfig();
+    const frontierModel = sanitizeModelConfig(
+      req.body?.frontierModel as Partial<ModelEndpointConfig> | undefined,
+      currentConfig.frontierModel
+    );
+    const structuredModel = sanitizeModelConfig(
+      req.body?.structuredModel as Partial<ModelEndpointConfig> | undefined,
+      currentConfig.structuredModel
+    );
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const controller = new AbortController();
+    req.on('close', () => {
+      controller.abort();
+    });
+
+    const sendEvent = (payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    const readHeader = (name: string): string | undefined => {
+      const v = req.headers[name];
+      return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+    };
+    const byokApiKey = readHeader('x-byok-api-key');
+    const byokKeys = {
+      gemini: readHeader('x-byok-gemini-key'),
+      'openai-compatible': readHeader('x-byok-openai-key'),
+      anthropic: readHeader('x-byok-anthropic-key'),
+    };
+    const strictByok = isStrictByokActive();
+
+    try {
+      await runHybridTask({
+        task,
+        preference,
+        maxRetries,
+        frontierModel,
+        structuredModel,
+        byokApiKey,
+        byokKeys,
+        strictByok,
+        signal: controller.signal,
+        onEvent: (event) => sendEvent(event),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Execution failed';
+      sendEvent({
+        type: 'error',
+        message: redactSecrets(message),
+      });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Harness Studio running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Harness Studio server:', err);
+  process.exit(1);
+});

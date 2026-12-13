@@ -1,0 +1,6 @@
+{
+  "name": "Harness Studio",
+  "description": "Hybrid agentic coding harness and task router combining FreeHand frontier execution and Structured guarded execution with automatic escalation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
