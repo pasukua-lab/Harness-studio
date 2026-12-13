@@ -14,9 +14,12 @@ import { SessionStream } from './components/SessionStream';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   isCliSubscriptionProvider,
+  isLocalBaseUrl,
   loadByokKeys,
+  loadCustomBaseUrl,
   maskApiKey,
   saveByokKeys,
+  saveCustomBaseUrl,
   type ByokApiProvider,
   type ByokKeyMap,
 } from './lib/byok';
@@ -39,12 +42,15 @@ import {
   type StarterScenario,
 } from './lib/sessions';
 import type {
+  CheckpointSummary,
   CliSessionStatus,
   CliSubscriptionProviderKind,
   ExecutionMode,
   HarnessEvent,
   LocalEndpointStatus,
   ModelEndpointConfig,
+  PermissionMode,
+  RepoContextSource,
   RoutingDecision,
   RoutingPreference,
   SandboxFileEntry,
@@ -80,6 +86,9 @@ export default function App() {
   const [maxRetries, setMaxRetries] = useState<number>(2);
 
   const [byokKeys, setByokKeys] = useState<ByokKeyMap>(() => loadByokKeys());
+  const [customBaseUrl, setCustomBaseUrl] = useState<string>(() =>
+    loadCustomBaseUrl()
+  );
   const [byokModalOpen, setByokModalOpen] = useState<boolean>(false);
 
   const [sessions, setSessions] = useState<HarnessSession[]>(() =>
@@ -92,6 +101,8 @@ export default function App() {
 
   const [task, setTask] = useState<string>('');
   const [preference, setPreference] = useState<RoutingPreference>('auto');
+  const [permissionMode, setPermissionMode] =
+    useState<PermissionMode>('auto-safe');
   const [routePreview, setRoutePreview] = useState<RoutingDecision | null>(
     null
   );
@@ -101,6 +112,10 @@ export default function App() {
 
   const [sandboxFiles, setSandboxFiles] = useState<SandboxFileEntry[]>([]);
   const [historyContent, setHistoryContent] = useState<string>('');
+  const [repoContextSources, setRepoContextSources] = useState<
+    RepoContextSource[]
+  >([]);
+  const [checkpoints, setCheckpoints] = useState<CheckpointSummary[]>([]);
   const [resettingSandbox, setResettingSandbox] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -159,15 +174,22 @@ export default function App() {
       const data = (await res.json()) as {
         files: SandboxFileEntry[];
         history: string;
+        repoContext?: RepoContextSource[];
+        checkpoints?: CheckpointSummary[];
       };
       setSandboxFiles(data.files);
       setHistoryContent(data.history);
+      if (data.repoContext) setRepoContextSources(data.repoContext);
+      if (data.checkpoints) setCheckpoints(data.checkpoints);
       setServerReachable(true);
       saveOfflineCache({ files: data.files, history: data.history });
     } catch {
       const cached = loadOfflineCache();
       setSandboxFiles(cached.files ?? OFFLINE_DEFAULT_FILES);
       setHistoryContent(cached.history ?? OFFLINE_DEFAULT_HISTORY);
+      setRepoContextSources(
+        cached.config?.repoContext ?? OFFLINE_DEFAULT_CONFIG.repoContext ?? []
+      );
     }
   }, []);
 
@@ -206,6 +228,8 @@ export default function App() {
         setFrontierModel(data.frontierModel);
         setStructuredModel(data.structuredModel);
         setMaxRetries(data.maxRetries);
+        if (data.repoContext) setRepoContextSources(data.repoContext);
+        if (data.checkpoints) setCheckpoints(data.checkpoints);
         setServerReachable(true);
         saveOfflineCache({ config: data });
       } catch {
@@ -216,6 +240,7 @@ export default function App() {
         setFrontierModel(fallback.frontierModel);
         setStructuredModel(fallback.structuredModel);
         setMaxRetries(fallback.maxRetries);
+        setRepoContextSources(fallback.repoContext ?? []);
         setServerReachable(false);
       }
       await refreshSandbox();
@@ -252,6 +277,33 @@ export default function App() {
   const handleSaveByokKeys = (next: ByokKeyMap) => {
     setByokKeys(next);
     saveByokKeys(next);
+  };
+
+  const handleSaveCustomBaseUrl = (nextBaseUrl: string) => {
+    setCustomBaseUrl(nextBaseUrl);
+    saveCustomBaseUrl(nextBaseUrl);
+    if (!nextBaseUrl.trim()) return;
+    const isLocal = isLocalBaseUrl(nextBaseUrl);
+    const updateIfOpenAiCompatible = (
+      cfg: ModelEndpointConfig | null
+    ): ModelEndpointConfig | null => {
+      if (!cfg) return cfg;
+      if (cfg.provider === 'openai-compatible' || isLocal) {
+        return {
+          ...cfg,
+          provider: 'openai-compatible',
+          baseUrl: nextBaseUrl.trim(),
+          apiKeySlot: isLocal ? 'NONE' : 'OPENAI_API_KEY',
+          model:
+            cfg.provider === 'openai-compatible'
+              ? cfg.model
+              : 'qwen2.5-coder:14b',
+        };
+      }
+      return cfg;
+    };
+    setFrontierModel((prev) => updateIfOpenAiCompatible(prev));
+    setStructuredModel((prev) => updateIfOpenAiCompatible(prev));
   };
 
   const handleSelectCliSubscription = (
@@ -312,14 +364,71 @@ export default function App() {
         const data = (await res.json()) as {
           files: SandboxFileEntry[];
           history: string;
+          repoContext?: RepoContextSource[];
+          checkpoints?: CheckpointSummary[];
         };
         setSandboxFiles(data.files);
         setHistoryContent(data.history);
+        if (data.repoContext) setRepoContextSources(data.repoContext);
+        if (data.checkpoints) setCheckpoints(data.checkpoints);
         saveOfflineCache({ files: data.files, history: data.history });
       }
     } finally {
       setResettingSandbox(false);
     }
+  };
+
+  const handleCreateCheckpoint = async () => {
+    if (!serverReachable) return;
+    const res = await fetch('/api/sandbox/checkpoints', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'Manual workspace snapshot' }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        checkpoints: CheckpointSummary[];
+      };
+      setCheckpoints(data.checkpoints);
+    }
+  };
+
+  const handleRollbackCheckpoint = async (checkpointId: string) => {
+    if (!serverReachable || isRunning) return;
+    const res = await fetch(
+      `/api/sandbox/checkpoints/${encodeURIComponent(checkpointId)}/rollback`,
+      { method: 'POST' }
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        files: SandboxFileEntry[];
+        history: string;
+        repoContext?: RepoContextSource[];
+        checkpoints?: CheckpointSummary[];
+      };
+      setSandboxFiles(data.files);
+      setHistoryContent(data.history);
+      if (data.repoContext) setRepoContextSources(data.repoContext);
+      if (data.checkpoints) setCheckpoints(data.checkpoints);
+      saveOfflineCache({ files: data.files, history: data.history });
+    }
+  };
+
+  const handleRespondApproval = async (
+    approvalId: string,
+    approved: boolean
+  ) => {
+    if (activeSession && latestTurn) {
+      updateTurnInSession(activeSession.id, latestTurn.id, (t) => ({
+        ...t,
+        pendingApproval: null,
+      }));
+    }
+    await fetch('/api/harness/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approvalId, approved }),
+    });
   };
 
   const handleSaveHistory = async (content: string) => {
@@ -366,10 +475,38 @@ export default function App() {
     setIsRunning(false);
   };
 
+  const resolveModelWithCustomBase = (
+    cfg: ModelEndpointConfig | null
+  ): ModelEndpointConfig | null => {
+    if (!cfg) return null;
+    if (
+      cfg.provider === 'openai-compatible' &&
+      customBaseUrl.trim() &&
+      !isLocalBaseUrl(cfg.baseUrl)
+    ) {
+      return {
+        ...cfg,
+        baseUrl: customBaseUrl.trim(),
+        apiKeySlot: isLocalBaseUrl(customBaseUrl)
+          ? 'NONE'
+          : cfg.apiKeySlot,
+      };
+    }
+    return cfg;
+  };
+
+  const effectiveFrontier = resolveModelWithCustomBase(frontierModel);
+  const effectiveStructured = resolveModelWithCustomBase(structuredModel);
   const targetModel =
-    routePreview?.selectedMode === 'freehand' ? frontierModel : structuredModel;
+    routePreview?.selectedMode === 'freehand'
+      ? effectiveFrontier
+      : effectiveStructured;
   const activeProvider = targetModel?.provider ?? 'gemini';
   const activeIsCli = isCliSubscriptionProvider(activeProvider);
+  const activeIsLocal = Boolean(
+    targetModel &&
+      (targetModel.apiKeySlot === 'NONE' || isLocalBaseUrl(targetModel.baseUrl))
+  );
   const activeByokKey = !activeIsCli
     ? byokKeys[activeProvider as ByokApiProvider]?.trim() || ''
     : '';
@@ -383,20 +520,54 @@ export default function App() {
   const needsAuthBanner = Boolean(
     targetModel &&
       !activeIsCli &&
-      targetModel.apiKeySlot !== 'NONE' &&
+      !activeIsLocal &&
       !activeByokKey &&
       !activeEnvConfigured
   );
 
   const authSummaryLabel = activeIsCli
     ? `${activeProvider} (CLI)`
-    : targetModel?.apiKeySlot === 'NONE'
-      ? `${targetModel.model} (local)`
+    : activeIsLocal
+      ? `${targetModel?.model || 'local'} (local)`
       : activeByokKey
         ? `${activeProvider}: ${maskApiKey(activeByokKey)}`
         : activeEnvConfigured
           ? `${activeProvider}: .env`
           : `${activeProvider}: Key needed`;
+
+  const buildSecondaryLocalFallback = (): ModelEndpointConfig | undefined => {
+    const onlineLocal = localEndpoints.find((ep) => ep.available);
+    if (onlineLocal) {
+      const model =
+        onlineLocal.models[0] ||
+        (onlineLocal.id === 'ollama' ? 'qwen2.5-coder:14b' : 'local-model');
+      return {
+        id: `fallback-${onlineLocal.id}`,
+        label: `Fallback ${onlineLocal.label}`,
+        provider: 'openai-compatible',
+        model,
+        baseUrl: onlineLocal.baseUrl,
+        apiKeySlot: 'NONE',
+        inputCostPerMillion: 0,
+        outputCostPerMillion: 0,
+        maxContextTokens: 32768,
+      };
+    }
+    if (customBaseUrl.trim() && isLocalBaseUrl(customBaseUrl)) {
+      return {
+        id: 'fallback-custom-local',
+        label: 'Fallback Local Endpoint',
+        provider: 'openai-compatible',
+        model: effectiveStructured?.model || 'local-model',
+        baseUrl: customBaseUrl.trim(),
+        apiKeySlot: 'NONE',
+        inputCostPerMillion: 0,
+        outputCostPerMillion: 0,
+        maxContextTokens: 32768,
+      };
+    }
+    return undefined;
+  };
 
   const executePrompt = async (
     promptText: string,
@@ -408,10 +579,15 @@ export default function App() {
     const currentTargetModel =
       prefToUse === 'freehand' ||
       (prefToUse === 'auto' && routePreview?.selectedMode === 'freehand')
-        ? frontierModel
-        : structuredModel;
+        ? effectiveFrontier
+        : effectiveStructured;
     const currentProvider = currentTargetModel?.provider ?? 'gemini';
     const currentIsCli = isCliSubscriptionProvider(currentProvider);
+    const currentIsLocal = Boolean(
+      currentTargetModel &&
+        (currentTargetModel.apiKeySlot === 'NONE' ||
+          isLocalBaseUrl(currentTargetModel.baseUrl))
+    );
     const currentByokKey = !currentIsCli
       ? byokKeys[currentProvider as ByokApiProvider]?.trim() || ''
       : '';
@@ -428,8 +604,11 @@ export default function App() {
       createdAt: new Date().toISOString(),
       prompt: trimmed,
       preference: prefToUse,
+      permissionMode,
       routeDecision: routePreview,
       activeMode: null,
+      checkpoint: null,
+      pendingApproval: null,
       steps: [],
       compactions: [],
       escalation: null,
@@ -462,25 +641,20 @@ export default function App() {
       return;
     }
 
-    if (!isOnline && currentTargetModel?.apiKeySlot !== 'NONE') {
+    if (!isOnline && !currentIsLocal) {
       updateTurnInSession(sessionId, turnId, (t) => ({
         ...t,
         runError:
-          'Browser is offline. Switch to an offline local model preset (Ollama, LM Studio, or llama.cpp) or reconnect to reach cloud APIs.',
+          'Browser is offline. Configure a local BASE_URL (Ollama, LM Studio, or llama.cpp) or reconnect to reach cloud APIs.',
       }));
       setByokModalOpen(true);
       return;
     }
 
-    if (
-      !currentIsCli &&
-      currentTargetModel?.apiKeySlot !== 'NONE' &&
-      !currentByokKey &&
-      !currentEnvOk
-    ) {
+    if (!currentIsCli && !currentIsLocal && !currentByokKey && !currentEnvOk) {
       updateTurnInSession(sessionId, turnId, (t) => ({
         ...t,
-        runError: `Please enter your own ${currentProvider} API key, configure ${currentTargetModel?.apiKeySlot ?? 'the key'} in .env, or select a local CLI subscription / offline model.`,
+        runError: `Please enter your own ${currentProvider} API key, configure a local BASE_URL with placeholder "local", set ${currentTargetModel?.apiKeySlot ?? 'the key'} in .env, or select a CLI subscription.`,
       }));
       setByokModalOpen(true);
       return;
@@ -500,12 +674,16 @@ export default function App() {
       };
       if (currentByokKey) {
         headers['X-BYOK-API-Key'] = currentByokKey;
+      } else if (currentIsLocal) {
+        headers['X-BYOK-API-Key'] = 'local';
       }
       if (byokKeys.gemini?.trim()) {
         headers['X-BYOK-Gemini-Key'] = byokKeys.gemini.trim();
       }
       if (byokKeys['openai-compatible']?.trim()) {
         headers['X-BYOK-OpenAI-Key'] = byokKeys['openai-compatible'].trim();
+      } else if (customBaseUrl.trim() && isLocalBaseUrl(customBaseUrl)) {
+        headers['X-BYOK-OpenAI-Key'] = 'local';
       }
       if (byokKeys.anthropic?.trim()) {
         headers['X-BYOK-Anthropic-Key'] = byokKeys.anthropic.trim();
@@ -517,9 +695,11 @@ export default function App() {
         body: JSON.stringify({
           task: trimmed,
           preference: prefToUse,
+          permissionMode,
           maxRetries,
-          frontierModel,
-          structuredModel,
+          frontierModel: effectiveFrontier,
+          structuredModel: effectiveStructured,
+          fallbackLocalModel: buildSecondaryLocalFallback(),
         }),
         signal: controller.signal,
       });
@@ -567,6 +747,28 @@ export default function App() {
                 routeDecision: event.decision,
               }));
               break;
+            case 'repo_context':
+              setRepoContextSources(event.sources);
+              break;
+            case 'checkpoint':
+              setCheckpoints((prev) => [event.checkpoint, ...prev].slice(0, 20));
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                checkpoint: event.checkpoint,
+              }));
+              break;
+            case 'approval_request':
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                pendingApproval: event,
+              }));
+              break;
+            case 'approval_resolved':
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                pendingApproval: null,
+              }));
+              break;
             case 'mode_start':
               setActiveMode(event.mode);
               updateTurnInSession(sessionId, turnId, (t) => ({
@@ -584,6 +786,8 @@ export default function App() {
                     beforeTokens: event.beforeTokens,
                     afterTokens: event.afterTokens,
                     summary: event.summary,
+                    preservedRules: event.preservedRules,
+                    preservedDiff: event.preservedDiff,
                   },
                 ],
               }));
@@ -607,6 +811,7 @@ export default function App() {
             case 'complete':
               updateTurnInSession(sessionId, turnId, (t) => ({
                 ...t,
+                pendingApproval: null,
                 completion: {
                   success: event.success,
                   finalMode: event.finalMode,
@@ -616,6 +821,7 @@ export default function App() {
                   totalUsage: event.totalUsage,
                   totalDurationMs: event.totalDurationMs,
                   workspaceDiff: event.workspaceDiff,
+                  checkpointId: event.checkpointId,
                 },
               }));
               void refreshSandbox();
@@ -623,6 +829,7 @@ export default function App() {
             case 'error':
               updateTurnInSession(sessionId, turnId, (t) => ({
                 ...t,
+                pendingApproval: null,
                 runError: event.message,
               }));
               break;
@@ -634,6 +841,7 @@ export default function App() {
         const msg = err instanceof Error ? err.message : 'Run interrupted';
         updateTurnInSession(sessionId, turnId, (t) => ({
           ...t,
+          pendingApproval: null,
           runError: msg,
         }));
       }
@@ -679,7 +887,7 @@ export default function App() {
 
       {/* Center Session Viewport */}
       <div className="flex-1 min-w-0 flex flex-col h-full">
-        {/* Compact Claude Code Top Session Header */}
+        {/* Compact Top Session Header */}
         <header className="h-12 px-4 sm:px-6 border-b border-zinc-200 dark:border-zinc-800 bg-[#faf9f7] dark:bg-[#111113] flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             {(!sidebarOpen || !mobileSidebarOpen) && (
@@ -705,7 +913,8 @@ export default function App() {
                 ·{' '}
                 {routePreview.selectedMode === 'freehand'
                   ? 'FreeHand'
-                  : 'Structured'}
+                  : 'Structured'}{' '}
+                · {permissionMode}
               </span>
             )}
           </div>
@@ -714,7 +923,9 @@ export default function App() {
             <button
               type="button"
               onClick={() => setDarkMode((prev) => !prev)}
-              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label={
+                darkMode ? 'Switch to light mode' : 'Switch to dark mode'
+              }
               className="p-1.5 text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 rounded-md hover:bg-zinc-200/60 dark:hover:bg-zinc-800 cursor-pointer"
             >
               {darkMode ? (
@@ -740,7 +951,7 @@ export default function App() {
           </div>
         </header>
 
-        {!config || !frontierModel || !structuredModel ? (
+        {!config || !effectiveFrontier || !effectiveStructured ? (
           <div className="flex-1 p-8 max-w-3xl mx-auto w-full space-y-4">
             <div className="h-6 w-64 bg-zinc-200/70 dark:bg-zinc-800 rounded" />
             <div className="h-4 w-96 bg-zinc-200/50 dark:bg-zinc-800/70 rounded" />
@@ -751,8 +962,9 @@ export default function App() {
               turns={activeSession?.turns ?? []}
               isRunning={isRunning}
               sandboxDir={config.sandboxDir}
-              frontierModel={frontierModel}
-              structuredModel={structuredModel}
+              repoContextSources={repoContextSources}
+              frontierModel={effectiveFrontier}
+              structuredModel={effectiveStructured}
               needsAuthBanner={needsAuthBanner}
               activeProviderLabel={activeProvider}
               onOpenByokModal={() => setByokModalOpen(true)}
@@ -765,6 +977,8 @@ export default function App() {
                 setInspectorTab('telemetry');
                 setInspectorOpen(true);
               }}
+              onRespondApproval={handleRespondApproval}
+              onRollbackCheckpoint={handleRollbackCheckpoint}
             />
 
             <PromptComposer
@@ -772,11 +986,13 @@ export default function App() {
               onTaskChange={setTask}
               preference={preference}
               onPreferenceChange={setPreference}
+              permissionMode={permissionMode}
+              onPermissionModeChange={setPermissionMode}
               maxRetries={maxRetries}
               onMaxRetriesChange={setMaxRetries}
               routePreview={routePreview}
-              frontierModel={frontierModel}
-              structuredModel={structuredModel}
+              frontierModel={effectiveFrontier}
+              structuredModel={effectiveStructured}
               presets={config.presets}
               cliSessions={cliSessions}
               localEndpoints={localEndpoints}
@@ -791,8 +1007,8 @@ export default function App() {
         )}
       </div>
 
-      {/* Right Claude Code Inspector Panel */}
-      {config && frontierModel && structuredModel && (
+      {/* Right Inspector Panel */}
+      {config && effectiveFrontier && effectiveStructured && (
         <InspectorDrawer
           open={inspectorOpen}
           activeTab={inspectorTab}
@@ -804,13 +1020,17 @@ export default function App() {
           routePreview={routePreview}
           maxRetries={maxRetries}
           sandboxDir={config.sandboxDir}
+          repoContextSources={repoContextSources}
+          checkpoints={checkpoints}
+          onCreateCheckpoint={handleCreateCheckpoint}
+          onRollbackCheckpoint={handleRollbackCheckpoint}
           selectedFilePath={selectedFilePath}
           onSelectFilePath={setSelectedFilePath}
           historyContent={historyContent}
           serverReachable={serverReachable}
           onSaveHistory={handleSaveHistory}
-          frontierModel={frontierModel}
-          structuredModel={structuredModel}
+          frontierModel={effectiveFrontier}
+          structuredModel={effectiveStructured}
           onChangeFrontier={setFrontierModel}
           onChangeStructured={setStructuredModel}
           presets={config.presets}
@@ -833,6 +1053,8 @@ export default function App() {
         onClose={() => setByokModalOpen(false)}
         byokKeys={byokKeys}
         onSaveByokKeys={handleSaveByokKeys}
+        customBaseUrl={customBaseUrl}
+        onSaveCustomBaseUrl={handleSaveCustomBaseUrl}
         keyStatus={
           config?.keyStatus ?? {
             GEMINI_API_KEY: false,

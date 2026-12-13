@@ -21,6 +21,14 @@ export const OFFLINE_DEFAULT_CONFIG: ServerConfigPayload = {
   structuredMaxSteps: 12,
   compactionThresholdTokens: 5500,
   strictByok: false,
+  repoContext: [
+    {
+      filename: 'HARNESS.md',
+      charCount: 280,
+      preview: 'Runtime: Node.js ESM (.mjs) · Always run npm test after editing.',
+    },
+  ],
+  checkpoints: [],
   keyStatus: {
     GEMINI_API_KEY: false,
     OPENAI_API_KEY: false,
@@ -118,6 +126,7 @@ export const OFFLINE_DEFAULT_CONFIG: ServerConfigPayload = {
 };
 
 export const OFFLINE_DEFAULT_FILES: SandboxFileEntry[] = [
+  { path: 'HARNESS.md', size: 280, isDirectory: false },
   { path: 'history.md', size: 220, isDirectory: false },
   { path: 'package.json', size: 150, isDirectory: false },
   { path: 'src', size: 0, isDirectory: true },
@@ -132,6 +141,12 @@ Use this file in FreeHand Mode to track discoveries, completed edits, test resul
 `;
 
 export const OFFLINE_DEFAULT_FILE_CONTENTS: Record<string, string> = {
+  'HARNESS.md': `# Repository Rules & Agent Guidelines
+
+- Runtime: Node.js ESM (.mjs) with zero external runtime dependencies.
+- Verification: Always run \`npm test\` after editing source or test files.
+- Code style: Validate numeric inputs and keep currency math rounded via \`roundCents\`.
+`,
   'history.md': OFFLINE_DEFAULT_HISTORY,
   'package.json':
     '{\n  "name": "sandbox-order-engine",\n  "version": "1.0.0",\n  "type": "module",\n  "scripts": {\n    "test": "node --test tests/*.test.mjs"\n  }\n}\n',

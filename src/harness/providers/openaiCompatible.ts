@@ -85,6 +85,30 @@ export function validateEndpointUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export function isLocalEndpointUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    let host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const mappedHex = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mappedHex) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      host = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+    return (
+      host === 'localhost' ||
+      host === '::1' ||
+      host === '::' ||
+      host.endsWith('.local') ||
+      host.endsWith('.localhost') ||
+      /^127\./.test(host) ||
+      /^0\./.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class OpenAICompatibleProvider implements ModelProvider {
   public readonly config: ModelEndpointConfig;
   private readonly endpointUrl: string;
@@ -99,6 +123,16 @@ export class OpenAICompatibleProvider implements ModelProvider {
     validateEndpointUrl(base);
     this.endpointUrl = `${base}/chat/completions`;
 
+    const isLocal = isLocalEndpointUrl(base);
+    if (isLocal) {
+      // Local endpoints (Ollama, llama.cpp, LM Studio) accept any placeholder string like "local" or no key
+      const candidate =
+        options.byokApiKey?.trim() ||
+        (options.strictByok ? undefined : getValidEnvSecret(config.apiKeySlot));
+      this.apiKey = candidate || 'local';
+      return;
+    }
+
     if (config.apiKeySlot !== 'NONE') {
       const trimmedByok = options.byokApiKey?.trim();
       this.apiKey = options.strictByok
@@ -107,7 +141,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       if (!this.apiKey) {
         throw new Error(
           options.strictByok
-            ? `BYOK API key is required for ${base}. Enter your own API key in Harness Studio settings (or switch to a NONE-key local endpoint).`
+            ? `BYOK API key is required for ${base}. Enter your own API key in Harness Studio settings (or configure a local BASE_URL like http://localhost:11434/v1).`
             : `Missing ${config.apiKeySlot} for endpoint ${base}. Supply a BYOK key or set it in your local .env.`
         );
       }

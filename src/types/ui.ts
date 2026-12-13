@@ -1,13 +1,18 @@
 import type {
   ApiKeySlot,
+  ApprovalRequestEvent,
   AuthMode,
+  CheckpointSummary,
   CliSessionStatus,
   CliSubscriptionProviderKind,
+  CommandRiskLevel,
   EscalationPayload,
   ExecutionMode,
   HarnessEvent,
   ModelEndpointConfig,
+  PermissionMode,
   ProviderKind,
+  RepoContextSource,
   RoutingDecision,
   RoutingPreference,
   SandboxFileEntry,
@@ -17,14 +22,19 @@ import type {
 
 export type {
   ApiKeySlot,
+  ApprovalRequestEvent,
   AuthMode,
+  CheckpointSummary,
   CliSessionStatus,
   CliSubscriptionProviderKind,
+  CommandRiskLevel,
   EscalationPayload,
   ExecutionMode,
   HarnessEvent,
   ModelEndpointConfig,
+  PermissionMode,
   ProviderKind,
+  RepoContextSource,
   RoutingDecision,
   RoutingPreference,
   SandboxFileEntry,
@@ -44,6 +54,8 @@ export interface ServerConfigPayload {
   keyStatus: Record<ApiKeySlot, boolean>;
   cliSessions: CliSessionStatus[];
   strictByok: boolean;
+  repoContext?: RepoContextSource[];
+  checkpoints?: CheckpointSummary[];
   prompts: {
     freehandWordCount: number;
     freehandPrompt: string;
@@ -56,6 +68,8 @@ export interface CompactionNotice {
   beforeTokens: number;
   afterTokens: number;
   summary: string;
+  preservedRules?: boolean;
+  preservedDiff?: boolean;
 }
 
 export interface RunCompletionState {
@@ -67,6 +81,7 @@ export interface RunCompletionState {
   totalUsage: TokenUsage;
   totalDurationMs: number;
   workspaceDiff: string;
+  checkpointId?: string;
 }
 
 export interface LocalEndpointStatus {

@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  isLocalBaseUrl,
   maskApiKey,
   type ByokApiProvider,
   type ByokKeyMap,
@@ -27,6 +28,8 @@ interface ByokAuthModalProps {
   onClose: () => void;
   byokKeys: ByokKeyMap;
   onSaveByokKeys: (next: ByokKeyMap) => void;
+  customBaseUrl: string;
+  onSaveCustomBaseUrl: (nextBaseUrl: string) => void;
   keyStatus: Record<ApiKeySlot, boolean>;
   strictByok: boolean;
   activeProvider: ProviderKind;
@@ -73,6 +76,8 @@ export function ByokAuthModal({
   onClose,
   byokKeys,
   onSaveByokKeys,
+  customBaseUrl,
+  onSaveCustomBaseUrl,
   keyStatus,
   strictByok,
   activeProvider,
@@ -84,6 +89,7 @@ export function ByokAuthModal({
   onSelectLocalModel,
 }: ByokAuthModalProps) {
   const [draftKeys, setDraftKeys] = useState<ByokKeyMap>(byokKeys);
+  const [draftBaseUrl, setDraftBaseUrl] = useState<string>(customBaseUrl);
   const [visible, setVisible] = useState<Record<ByokApiProvider, boolean>>({
     gemini: false,
     'openai-compatible': false,
@@ -96,19 +102,28 @@ export function ByokAuthModal({
   useEffect(() => {
     if (open) {
       setDraftKeys(byokKeys);
+      setDraftBaseUrl(customBaseUrl);
       setSavedNotice(null);
     }
-  }, [open, byokKeys]);
+  }, [open, byokKeys, customBaseUrl]);
 
   if (!open) return null;
 
   const handleSave = () => {
+    const trimmedBase = draftBaseUrl.trim();
+    const oaiKey = draftKeys['openai-compatible'].trim();
     onSaveByokKeys({
       gemini: draftKeys.gemini.trim(),
-      'openai-compatible': draftKeys['openai-compatible'].trim(),
+      'openai-compatible':
+        !oaiKey && isLocalBaseUrl(trimmedBase) ? 'local' : oaiKey,
       anthropic: draftKeys.anthropic.trim(),
     });
-    setSavedNotice('API keys saved to browser localStorage.');
+    onSaveCustomBaseUrl(trimmedBase);
+    setSavedNotice(
+      trimmedBase && isLocalBaseUrl(trimmedBase)
+        ? `Saved local endpoint (${trimmedBase}) with placeholder API key support.`
+        : 'BYOK keys & endpoint settings saved to browser localStorage.'
+    );
   };
 
   const handleClear = (provider: ByokApiProvider) => {
@@ -362,9 +377,11 @@ export function ByokAuthModal({
                         }))
                       }
                       placeholder={
-                        hasEnvKey
-                          ? `Optional override (${p.envSlot} active in local env)`
-                          : p.placeholder
+                        p.id === 'openai-compatible' && isLocalBaseUrl(draftBaseUrl)
+                          ? 'local (any placeholder accepted for local BASE_URL)'
+                          : hasEnvKey
+                            ? `Optional override (${p.envSlot} active in local env)`
+                            : p.placeholder
                       }
                       autoComplete="off"
                       spellCheck={false}
@@ -395,6 +412,68 @@ export function ByokAuthModal({
                       </button>
                     )}
                   </div>
+                  {p.id === 'openai-compatible' && (
+                    <div className="pt-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label
+                          htmlFor="byok-custom-base-url"
+                          className="text-[11px] font-medium text-zinc-700 dark:text-zinc-300"
+                        >
+                          Custom BASE_URL (Optional — e.g. Ollama or llama.cpp)
+                        </label>
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftBaseUrl('http://localhost:11434/v1');
+                              if (!draftKeys['openai-compatible'].trim()) {
+                                setDraftKeys((prev) => ({
+                                  ...prev,
+                                  'openai-compatible': 'local',
+                                }));
+                              }
+                            }}
+                            className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 underline cursor-pointer"
+                          >
+                            Ollama
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDraftBaseUrl('http://127.0.0.1:8080/v1');
+                              if (!draftKeys['openai-compatible'].trim()) {
+                                setDraftKeys((prev) => ({
+                                  ...prev,
+                                  'openai-compatible': 'local',
+                                }));
+                              }
+                            }}
+                            className="text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 underline cursor-pointer"
+                          >
+                            llama.cpp
+                          </button>
+                          {draftBaseUrl && (
+                            <button
+                              type="button"
+                              onClick={() => setDraftBaseUrl('')}
+                              className="text-zinc-500 hover:text-red-600 underline cursor-pointer"
+                            >
+                              Reset
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <input
+                        id="byok-custom-base-url"
+                        type="url"
+                        value={draftBaseUrl}
+                        onChange={(e) => setDraftBaseUrl(e.target.value)}
+                        placeholder="https://api.openai.com/v1 or http://localhost:11434/v1"
+                        spellCheck={false}
+                        className="w-full rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3 py-1.5 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                      />
+                    </div>
+                  )}
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
                     {p.hint}
                   </p>

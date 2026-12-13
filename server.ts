@@ -14,7 +14,11 @@ import { detectCliSubscriptions } from './src/harness/providers/cliSubscription.
 import { classifyTaskRoute, runHybridTask } from './src/harness/router.js';
 import { SandboxWorkspace } from './src/harness/sandbox.js';
 import { redactSecrets } from './src/harness/security.js';
-import type { ModelEndpointConfig, RoutingPreference } from './src/harness/types.js';
+import type {
+  ModelEndpointConfig,
+  PermissionMode,
+  RoutingPreference,
+} from './src/harness/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -36,9 +40,16 @@ async function startServer() {
   const config = loadHarnessConfig();
   const sandbox = new SandboxWorkspace(config.sandboxDir);
 
+  const pendingApprovals = new Map<string, (approved: boolean) => void>();
+
   app.get('/api/config', async (_req, res) => {
     const currentConfig = loadHarnessConfig();
-    const freehandPrompt = buildFreeHandSystemPrompt(currentConfig.sandboxDir, '');
+    const repoContext = sandbox.loadRepoContext();
+    const freehandPrompt = buildFreeHandSystemPrompt(
+      currentConfig.sandboxDir,
+      '',
+      repoContext.combinedMarkdown
+    );
     const freehandWordCount = freehandPrompt.trim().split(/\s+/).length;
     const cliSessions = await detectCliSubscriptions();
 
@@ -54,6 +65,8 @@ async function startServer() {
       keyStatus: getConfiguredKeyStatus(),
       cliSessions,
       strictByok: isStrictByokActive(),
+      repoContext: repoContext.sources,
+      checkpoints: sandbox.checkpoints.listCheckpoints(),
       prompts: {
         freehandWordCount,
         freehandPrompt,
@@ -159,6 +172,8 @@ async function startServer() {
         rootDir: sandbox.rootDir,
         files: sandbox.listFiles(),
         history: sandbox.readHistory(),
+        repoContext: sandbox.loadRepoContext().sources,
+        checkpoints: sandbox.checkpoints.listCheckpoints(),
       });
     } catch (err) {
       res.status(500).json({
@@ -206,12 +221,80 @@ async function startServer() {
         ok: true,
         files: sandbox.listFiles(),
         history: sandbox.readHistory(),
+        repoContext: sandbox.loadRepoContext().sources,
+        checkpoints: sandbox.checkpoints.listCheckpoints(),
       });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to reset sandbox',
       });
     }
+  });
+
+  app.get('/api/sandbox/checkpoints', (_req, res) => {
+    try {
+      res.json({ checkpoints: sandbox.checkpoints.listCheckpoints() });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to list checkpoints',
+      });
+    }
+  });
+
+  app.post('/api/sandbox/checkpoints', (req, res) => {
+    const label =
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim()
+        : 'Manual workspace checkpoint';
+    try {
+      const checkpoint = sandbox.checkpoints.createCheckpoint(
+        label,
+        'manual',
+        'manual'
+      );
+      res.json({
+        ok: true,
+        checkpoint,
+        checkpoints: sandbox.checkpoints.listCheckpoints(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to create checkpoint',
+      });
+    }
+  });
+
+  app.post('/api/sandbox/checkpoints/:id/rollback', (req, res) => {
+    try {
+      const result = sandbox.checkpoints.rollbackToCheckpoint(req.params.id);
+      res.json({
+        ok: true,
+        restoredFiles: result.restoredFiles,
+        summary: result.summary,
+        files: sandbox.listFiles(),
+        history: sandbox.readHistory(),
+        repoContext: sandbox.loadRepoContext().sources,
+        checkpoints: sandbox.checkpoints.listCheckpoints(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Rollback failed',
+      });
+    }
+  });
+
+  app.post('/api/harness/approve', (req, res) => {
+    const approvalId =
+      typeof req.body?.approvalId === 'string' ? req.body.approvalId : '';
+    const approved = Boolean(req.body?.approved);
+    const resolver = pendingApprovals.get(approvalId);
+    if (!resolver) {
+      res.status(404).json({ error: 'Approval request not found or expired' });
+      return;
+    }
+    pendingApprovals.delete(approvalId);
+    resolver(approved);
+    res.json({ ok: true, approvalId, approved });
   });
 
   app.post('/api/harness/run', async (req, res) => {
@@ -224,6 +307,9 @@ async function startServer() {
     const prefRaw = req.body?.preference;
     const preference: RoutingPreference =
       prefRaw === 'freehand' || prefRaw === 'structured' ? prefRaw : 'auto';
+    const permRaw = req.body?.permissionMode;
+    const permissionMode: PermissionMode =
+      permRaw === 'ask' || permRaw === 'strict' ? permRaw : 'auto-safe';
     const maxRetries =
       typeof req.body?.maxRetries === 'number' ? req.body.maxRetries : undefined;
 
@@ -236,6 +322,12 @@ async function startServer() {
       req.body?.structuredModel as Partial<ModelEndpointConfig> | undefined,
       currentConfig.structuredModel
     );
+    const fallbackLocalModel = req.body?.fallbackLocalModel
+      ? sanitizeModelConfig(
+          req.body.fallbackLocalModel as Partial<ModelEndpointConfig>,
+          structuredModel
+        )
+      : undefined;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -243,8 +335,16 @@ async function startServer() {
     res.flushHeaders?.();
 
     const controller = new AbortController();
+    const runApprovalIds = new Set<string>();
     req.on('close', () => {
       controller.abort();
+      for (const id of runApprovalIds) {
+        const resolver = pendingApprovals.get(id);
+        if (resolver) {
+          pendingApprovals.delete(id);
+          resolver(false);
+        }
+      }
     });
 
     const sendEvent = (payload: unknown) => {
@@ -269,13 +369,34 @@ async function startServer() {
       await runHybridTask({
         task,
         preference,
+        permissionMode,
         maxRetries,
         frontierModel,
         structuredModel,
+        fallbackLocalModel,
         byokApiKey,
         byokKeys,
         strictByok,
         signal: controller.signal,
+        requestApproval: async (request) => {
+          runApprovalIds.add(request.approvalId);
+          sendEvent({
+            type: 'approval_request',
+            ...request,
+          });
+          return new Promise<boolean>((resolve) => {
+            const timeout = setTimeout(() => {
+              pendingApprovals.delete(request.approvalId);
+              runApprovalIds.delete(request.approvalId);
+              resolve(false);
+            }, 60_000);
+            pendingApprovals.set(request.approvalId, (approved) => {
+              clearTimeout(timeout);
+              runApprovalIds.delete(request.approvalId);
+              resolve(approved);
+            });
+          });
+        },
         onEvent: (event) => sendEvent(event),
       });
     } catch (err) {

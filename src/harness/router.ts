@@ -121,9 +121,22 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
   const baselineSnapshot = sandbox.snapshotTextFiles();
   const totalStart = Date.now();
   const emit = options.onEvent;
+  const permissionMode = options.permissionMode ?? 'auto-safe';
 
   const decision = classifyTaskRoute(options.task, options.preference ?? 'auto');
   emit?.({ type: 'routing', decision });
+
+  let checkpointId: string | undefined;
+  if (permissionMode !== 'strict') {
+    const label = options.task.trim().slice(0, 60) || 'Pre-run checkpoint';
+    const cp = sandbox.checkpoints.createCheckpoint(
+      `Before: ${label}`,
+      decision.selectedMode,
+      'auto'
+    );
+    checkpointId = cp.id;
+    emit?.({ type: 'checkpoint', checkpoint: cp });
+  }
 
   const totalUsage: TokenUsage = {
     inputTokens: 0,
@@ -145,6 +158,9 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
         provider: frontierProvider,
         sandbox,
         config,
+        permissionMode,
+        baselineSnapshot,
+        requestApproval: options.requestApproval,
         onEvent: emit,
         signal: options.signal,
       });
@@ -159,6 +175,7 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
         totalUsage: res.usage,
         totalDurationMs: Date.now() - totalStart,
         workspaceDiff,
+        checkpointId,
       });
 
       return {
@@ -183,6 +200,8 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
       sandbox,
       config,
       baselineSnapshot,
+      permissionMode,
+      requestApproval: options.requestApproval,
       onEvent: emit,
       signal: options.signal,
     });
@@ -193,47 +212,136 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
 
     // Automatic escalation if MAX_RETRIES on the same error triggered
     if (structuredRes.escalation?.triggered) {
-      const frontierProvider = createModelProvider(config.frontierModel, {
-        byokApiKey: resolveByokKey(config.frontierModel.provider),
-        strictByok: options.strictByok,
-      });
-      const freehandRes = await runFreeHandMode({
-        task: options.task,
-        provider: frontierProvider,
-        sandbox,
-        config,
-        escalation: structuredRes.escalation,
-        onEvent: emit,
-        signal: options.signal,
-      });
+      let escalatedProvider: ReturnType<typeof createModelProvider> | null = null;
+      let escalationInitError: string | null = null;
 
-      totalUsage.inputTokens += freehandRes.usage.inputTokens;
-      totalUsage.outputTokens += freehandRes.usage.outputTokens;
-      totalUsage.estimatedCostUsd += freehandRes.usage.estimatedCostUsd;
+      try {
+        escalatedProvider = createModelProvider(config.frontierModel, {
+          byokApiKey: resolveByokKey(config.frontierModel.provider),
+          strictByok: options.strictByok,
+        });
+      } catch (err) {
+        escalationInitError = err instanceof Error ? err.message : String(err);
+      }
 
-      const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);
-      const totalDurationMs = Date.now() - totalStart;
+      if (!escalatedProvider && options.fallbackLocalModel) {
+        try {
+          const fallbackCfg = sanitizeModelConfig(
+            options.fallbackLocalModel,
+            config.structuredModel
+          );
+          escalatedProvider = createModelProvider(fallbackCfg, {
+            byokApiKey: resolveByokKey(fallbackCfg.provider) || 'local',
+            strictByok: false,
+          });
+        } catch (err) {
+          escalationInitError = err instanceof Error ? err.message : String(err);
+        }
+      }
 
-      emit?.({
-        type: 'complete',
-        success: freehandRes.success,
-        finalMode: 'freehand',
-        escalated: true,
-        summary: freehandRes.summary,
-        totalUsage,
-        totalDurationMs,
-        workspaceDiff,
-      });
+      if (!escalatedProvider) {
+        const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);
+        const totalDurationMs = Date.now() - totalStart;
+        const pauseMessage = `Escalation paused cleanly: Structured Mode hit MAX_RETRIES (${config.maxRetries}) on "${structuredRes.escalation.repeatedErrorSignature}", and no frontier cloud key, internet connection, or secondary local model is configured (${escalationInitError ?? 'credentials missing'}). Review the checkpoint/diff or configure a fallback model.`;
 
-      return {
-        success: freehandRes.success,
-        finalMode: 'freehand',
-        escalated: true,
-        summary: freehandRes.summary,
-        totalUsage,
-        totalDurationMs,
-        workspaceDiff,
-      };
+        emit?.({
+          type: 'complete',
+          success: false,
+          finalMode: 'structured',
+          escalated: true,
+          summary: pauseMessage,
+          blockerReport: pauseMessage,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+          checkpointId,
+        });
+
+        return {
+          success: false,
+          finalMode: 'structured',
+          escalated: true,
+          summary: pauseMessage,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+        };
+      }
+
+      try {
+        const freehandRes = await runFreeHandMode({
+          task: options.task,
+          provider: escalatedProvider,
+          sandbox,
+          config,
+          permissionMode,
+          baselineSnapshot,
+          escalation: structuredRes.escalation,
+          requestApproval: options.requestApproval,
+          onEvent: emit,
+          signal: options.signal,
+        });
+
+        totalUsage.inputTokens += freehandRes.usage.inputTokens;
+        totalUsage.outputTokens += freehandRes.usage.outputTokens;
+        totalUsage.estimatedCostUsd += freehandRes.usage.estimatedCostUsd;
+
+        const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);
+        const totalDurationMs = Date.now() - totalStart;
+
+        emit?.({
+          type: 'complete',
+          success: freehandRes.success,
+          finalMode: 'freehand',
+          escalated: true,
+          summary: freehandRes.summary,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+          checkpointId,
+        });
+
+        return {
+          success: freehandRes.success,
+          finalMode: 'freehand',
+          escalated: true,
+          summary: freehandRes.summary,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+        };
+      } catch (escalationErr) {
+        const errMsg =
+          escalationErr instanceof Error
+            ? escalationErr.message
+            : String(escalationErr);
+        const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);
+        const totalDurationMs = Date.now() - totalStart;
+        const pauseMessage = `Escalation paused cleanly: Structured Mode hit MAX_RETRIES (${config.maxRetries}) on "${structuredRes.escalation.repeatedErrorSignature}", and the fallback FreeHand model could not reach its endpoint (${errMsg}). Check your local endpoint or internet connection, or roll back to checkpoint ${checkpointId ?? 'baseline'}.`;
+
+        emit?.({
+          type: 'complete',
+          success: false,
+          finalMode: 'structured',
+          escalated: true,
+          summary: pauseMessage,
+          blockerReport: pauseMessage,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+          checkpointId,
+        });
+
+        return {
+          success: false,
+          finalMode: 'structured',
+          escalated: true,
+          summary: pauseMessage,
+          totalUsage,
+          totalDurationMs,
+          workspaceDiff,
+        };
+      }
     }
 
     const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);
@@ -249,6 +357,7 @@ export async function runHybridTask(options: RunTaskOptions): Promise<{
       totalUsage,
       totalDurationMs,
       workspaceDiff,
+      checkpointId,
     });
 
     return {

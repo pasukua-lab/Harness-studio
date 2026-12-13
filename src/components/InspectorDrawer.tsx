@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
+  Camera,
+  RotateCcw,
   Save,
   Scissors,
   ShieldAlert,
@@ -20,11 +22,13 @@ import {
 import type { HarnessTurn } from '../lib/sessions';
 import type {
   ApiKeySlot,
+  CheckpointSummary,
   CliSessionStatus,
   ExecutionMode,
   LocalEndpointStatus,
   ModelEndpointConfig,
   ProviderKind,
+  RepoContextSource,
   RoutingDecision,
   TokenUsage,
 } from '../types/ui';
@@ -42,6 +46,10 @@ interface InspectorDrawerProps {
   routePreview: RoutingDecision | null;
   maxRetries: number;
   sandboxDir: string;
+  repoContextSources: RepoContextSource[];
+  checkpoints: CheckpointSummary[];
+  onCreateCheckpoint: () => Promise<void>;
+  onRollbackCheckpoint: (checkpointId: string) => Promise<void>;
   selectedFilePath: string;
   onSelectFilePath: (path: string) => void;
   historyContent: string;
@@ -224,7 +232,12 @@ export function InspectorDrawer({
   routePreview,
   maxRetries,
   sandboxDir,
+  repoContextSources,
+  checkpoints,
+  onCreateCheckpoint,
+  onRollbackCheckpoint,
   selectedFilePath,
+  onSelectFilePath,
   historyContent,
   serverReachable,
   onSaveHistory,
@@ -473,6 +486,91 @@ export function InspectorDrawer({
 
         {activeTab === 'files' && (
           <div className="space-y-4">
+            {/* Detected HARNESS.md / AGENTS.md Repo Context */}
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                  Repository Instructions
+                </span>
+                <span className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {repoContextSources.length > 0
+                    ? `${repoContextSources.length} active`
+                    : 'None'}
+                </span>
+              </div>
+              {repoContextSources.length > 0 ? (
+                <div className="space-y-1">
+                  {repoContextSources.map((src) => (
+                    <button
+                      key={src.filename}
+                      type="button"
+                      onClick={() => onSelectFilePath(src.filename)}
+                      className="w-full text-left flex items-center justify-between gap-2 text-[11px] font-mono px-2 py-1 rounded bg-zinc-50 dark:bg-zinc-950 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-800 dark:text-zinc-200 cursor-pointer"
+                    >
+                      <span>{src.filename}</span>
+                      <span className="text-zinc-400">{src.charCount} chars</span>
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Add <code className="font-mono">HARNESS.md</code> or{' '}
+                  <code className="font-mono">AGENTS.md</code> to inject build,
+                  test, and style rules automatically.
+                </p>
+              )}
+            </div>
+
+            {/* Workspace Checkpoints & One-Click Rollback */}
+            <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  Workspace Checkpoints
+                </span>
+                <button
+                  type="button"
+                  disabled={!serverReachable || isRunning}
+                  onClick={() => void onCreateCheckpoint()}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded cursor-pointer disabled:opacity-50"
+                >
+                  <Camera className="w-3 h-3" />
+                  Snapshot
+                </button>
+              </div>
+              {checkpoints.length === 0 ? (
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Checkpoints are created automatically before task edits so you can roll back cleanly in one step.
+                </p>
+              ) : (
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {checkpoints.slice(0, 6).map((cp) => (
+                    <div
+                      key={cp.id}
+                      className="flex items-center justify-between gap-2 rounded border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                          {cp.label}
+                        </div>
+                        <div className="font-mono text-zinc-500 dark:text-zinc-400">
+                          {cp.kind} · {cp.fileCount} files
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!serverReachable || isRunning}
+                        onClick={() => void onRollbackCheckpoint(cp.id)}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded shrink-0 cursor-pointer disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Rollback
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 overflow-hidden">
               <div className="px-3 py-2 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between text-xs">
                 <span className="font-mono font-medium text-zinc-900 dark:text-zinc-100 truncate">
@@ -482,7 +580,7 @@ export function InspectorDrawer({
                   Read-only
                 </span>
               </div>
-              <div className="p-3 max-h-64 overflow-auto">
+              <div className="p-3 max-h-56 overflow-auto">
                 {fileError ? (
                   <div className="text-xs font-mono text-red-700 dark:text-red-400">
                     {fileError}
@@ -513,7 +611,7 @@ export function InspectorDrawer({
               <textarea
                 value={historyDraft}
                 onChange={(e) => setHistoryDraft(e.target.value)}
-                rows={10}
+                rows={8}
                 className="w-full rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 p-2.5 text-[11px] font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none"
               />
 

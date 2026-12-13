@@ -164,11 +164,57 @@ export interface EscalationPayload {
   summary: string;
 }
 
+export type PermissionMode = 'ask' | 'auto-safe' | 'strict';
+
+export type CommandRiskLevel = 'read' | 'test' | 'mutate' | 'network' | 'destructive';
+
+export interface RepoContextSource {
+  filename: string;
+  charCount: number;
+  preview: string;
+}
+
+export interface RepositoryContextPayload {
+  sources: RepoContextSource[];
+  combinedMarkdown: string;
+}
+
+export interface CheckpointSummary {
+  id: string;
+  label: string;
+  kind: 'auto' | 'manual';
+  mode: ExecutionMode | 'manual';
+  createdAt: string;
+  fileCount: number;
+  gitCommit?: string;
+}
+
+export interface ApprovalRequestEvent {
+  type: 'approval_request';
+  approvalId: string;
+  toolName: string;
+  summary: string;
+  reason: string;
+  riskLevel: CommandRiskLevel;
+}
+
 export type HarnessEvent =
   | { type: 'routing'; decision: RoutingDecision }
-  | { type: 'mode_start'; mode: ExecutionMode; model: string; provider: ProviderKind }
+  | { type: 'repo_context'; sources: RepoContextSource[] }
+  | { type: 'mode_start'; mode: ExecutionMode; model: string; provider: ProviderKind; permissionMode: PermissionMode }
+  | { type: 'checkpoint'; checkpoint: CheckpointSummary }
+  | ApprovalRequestEvent
+  | { type: 'approval_resolved'; approvalId: string; approved: boolean }
+  | { type: 'hook_blocked'; hook: 'pre-command'; toolName: string; reason: string; commandPreview: string }
   | { type: 'step'; telemetry: StepTelemetry }
-  | { type: 'compaction'; beforeTokens: number; afterTokens: number; summary: string }
+  | {
+      type: 'compaction';
+      beforeTokens: number;
+      afterTokens: number;
+      summary: string;
+      preservedRules?: boolean;
+      preservedDiff?: boolean;
+    }
   | { type: 'escalation'; payload: EscalationPayload }
   | { type: 'history_updated'; content: string }
   | {
@@ -181,15 +227,28 @@ export type HarnessEvent =
       totalUsage: TokenUsage;
       totalDurationMs: number;
       workspaceDiff: string;
+      checkpointId?: string;
     }
   | { type: 'error'; message: string };
+
+export interface ApprovalDecisionHandler {
+  (request: {
+    approvalId: string;
+    toolName: string;
+    summary: string;
+    reason: string;
+    riskLevel: CommandRiskLevel;
+  }): Promise<boolean>;
+}
 
 export interface RunTaskOptions {
   task: string;
   preference?: RoutingPreference;
+  permissionMode?: PermissionMode;
   maxRetries?: number;
   frontierModel?: ModelEndpointConfig;
   structuredModel?: ModelEndpointConfig;
+  fallbackLocalModel?: ModelEndpointConfig;
   /** User-supplied Bring-Your-Own-Key (BYOK) passed strictly in-memory for the request. */
   byokApiKey?: string;
   /** Optional per-provider BYOK keys so cross-provider escalation resolves each provider's key. */
@@ -197,6 +256,7 @@ export interface RunTaskOptions {
   /** When true, refuse any fallback to server/developer environment API keys. */
   strictByok?: boolean;
   onEvent?: (event: HarnessEvent) => void;
+  requestApproval?: ApprovalDecisionHandler;
   signal?: AbortSignal;
 }
 
@@ -205,3 +265,4 @@ export interface SandboxFileEntry {
   size: number;
   isDirectory: boolean;
 }
+

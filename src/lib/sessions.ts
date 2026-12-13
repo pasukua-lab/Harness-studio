@@ -1,7 +1,10 @@
 import type {
+  ApprovalRequestEvent,
+  CheckpointSummary,
   CompactionNotice,
   EscalationPayload,
   ExecutionMode,
+  PermissionMode,
   RoutingDecision,
   RoutingPreference,
   RunCompletionState,
@@ -13,8 +16,11 @@ export interface HarnessTurn {
   createdAt: string;
   prompt: string;
   preference: RoutingPreference;
+  permissionMode?: PermissionMode;
   routeDecision: RoutingDecision | null;
   activeMode: ExecutionMode | null;
+  checkpoint?: CheckpointSummary | null;
+  pendingApproval?: ApprovalRequestEvent | null;
   steps: StepTelemetry[];
   compactions: CompactionNotice[];
   escalation: EscalationPayload | null;

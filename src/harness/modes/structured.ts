@@ -1,12 +1,16 @@
-import { STRUCTURED_SYSTEM_PROMPT } from '../prompts.js';
+import { smartCompactContext } from '../compaction.js';
+import { authorizeToolExecution, runPostCommandHook } from '../permissions.js';
+import { buildStructuredSystemPrompt } from '../prompts.js';
 import { estimateMessagesTokens } from '../providers/index.js';
 import { normalizeErrorSignature, type SandboxWorkspace } from '../sandbox.js';
 import type {
+  ApprovalDecisionHandler,
   ChatMessage,
   EscalationPayload,
   HarnessConfig,
   HarnessEvent,
   ModelProvider,
+  PermissionMode,
   StepTelemetry,
   TokenUsage,
   ToolDefinition,
@@ -102,61 +106,28 @@ export interface StructuredRunResult {
   steps: StepTelemetry[];
 }
 
-function compactMessageHistory(messages: ChatMessage[]): {
-  compacted: ChatMessage[];
-  beforeTokens: number;
-  afterTokens: number;
-  summary: string;
-} {
-  const beforeTokens = estimateMessagesTokens(messages);
-  if (messages.length <= 6) {
-    return {
-      compacted: messages,
-      beforeTokens,
-      afterTokens: beforeTokens,
-      summary: 'No compaction needed.',
-    };
-  }
-
-  const first = messages[0];
-  const middle = messages.slice(1, -4);
-  const tail = messages.slice(-4);
-
-  const toolTrace = middle
-    .filter((m) => m.role === 'tool' || (m.role === 'assistant' && m.toolCalls?.length))
-    .map((m) => {
-      if (m.role === 'assistant') {
-        const names = m.toolCalls?.map((t) => t.name).join(', ') || '';
-        return `Assistant called [${names}]`;
-      }
-      return `Tool(${m.toolName}): ${m.content.split('\n')[0].slice(0, 120)}`;
-    });
-
-  const summary = `Compacted ${middle.length} earlier turns:\n${toolTrace.slice(-10).join('\n')}`;
-  const compacted: ChatMessage[] = [
-    first,
-    { role: 'user', content: `[ROLLING CONTEXT COMPACTION]\n${summary}` },
-    ...tail,
-  ];
-
-  return {
-    compacted,
-    beforeTokens,
-    afterTokens: estimateMessagesTokens(compacted),
-    summary,
-  };
-}
-
 export async function runStructuredMode(params: {
   task: string;
   provider: ModelProvider;
   sandbox: SandboxWorkspace;
   config: HarnessConfig;
   baselineSnapshot: Map<string, string>;
+  permissionMode?: PermissionMode;
+  requestApproval?: ApprovalDecisionHandler;
   onEvent?: (event: HarnessEvent) => void;
   signal?: AbortSignal;
 }): Promise<StructuredRunResult> {
-  const { task, provider, sandbox, config, baselineSnapshot, onEvent, signal } = params;
+  const {
+    task,
+    provider,
+    sandbox,
+    config,
+    baselineSnapshot,
+    permissionMode = 'auto-safe',
+    requestApproval,
+    onEvent,
+    signal,
+  } = params;
   const runStart = Date.now();
   const steps: StepTelemetry[] = [];
   const cumulative: TokenUsage = {
@@ -165,11 +136,18 @@ export async function runStructuredMode(params: {
     estimatedCostUsd: 0,
   };
 
+  const repoContext = sandbox.loadRepoContext();
+  if (repoContext.sources.length > 0) {
+    onEvent?.({ type: 'repo_context', sources: repoContext.sources });
+  }
+  const systemPrompt = buildStructuredSystemPrompt(repoContext.combinedMarkdown);
+
   onEvent?.({
     type: 'mode_start',
     mode: 'structured',
     model: provider.config.model,
     provider: provider.config.provider,
+    permissionMode,
   });
 
   let messages: ChatMessage[] = [{ role: 'user', content: task }];
@@ -184,7 +162,12 @@ export async function runStructuredMode(params: {
     let contextCompacted = false;
     const estTokens = estimateMessagesTokens(messages);
     if (estTokens > config.compactionThresholdTokens && messages.length > 6) {
-      const comp = compactMessageHistory(messages);
+      const comp = smartCompactContext({
+        messages,
+        repoRulesSummary: repoContext.combinedMarkdown,
+        activeDiff: sandbox.computeDiffSince(baselineSnapshot),
+        recentErrors: errorLog,
+      });
       messages = comp.compacted;
       contextCompacted = true;
       onEvent?.({
@@ -192,12 +175,14 @@ export async function runStructuredMode(params: {
         beforeTokens: comp.beforeTokens,
         afterTokens: comp.afterTokens,
         summary: comp.summary,
+        preservedRules: comp.preservedRules,
+        preservedDiff: comp.preservedDiff,
       });
     }
 
     const stepStart = Date.now();
     const turn = await provider.generateTurn({
-      systemPrompt: STRUCTURED_SYSTEM_PROMPT,
+      systemPrompt,
       messages,
       tools: STRUCTURED_TOOLS,
     });
@@ -225,7 +210,9 @@ export async function runStructuredMode(params: {
       steps.push(telemetry);
       onEvent?.({ type: 'step', telemetry });
 
-      const stuckMatch = /\b(blocker|cannot proceed|stuck|unable to resolve)\b/i.test(finalText);
+      const stuckMatch = /\b(blocker|cannot proceed|stuck|unable to resolve)\b/i.test(
+        finalText
+      );
       return {
         success: !stuckMatch,
         summary: finalText,
@@ -257,7 +244,9 @@ export async function runStructuredMode(params: {
           case 'read_file': {
             const rel = String(tc.args.path || '');
             const startLine =
-              typeof tc.args.start_line === 'number' ? tc.args.start_line : undefined;
+              typeof tc.args.start_line === 'number'
+                ? tc.args.start_line
+                : undefined;
             const endLine =
               typeof tc.args.end_line === 'number' ? tc.args.end_line : undefined;
             output = sandbox.readFile(rel, startLine, endLine);
@@ -267,36 +256,60 @@ export async function runStructuredMode(params: {
             const rel = String(tc.args.path || '');
             const search = String(tc.args.search || '');
             const replace = String(tc.args.replace ?? '');
-            output = sandbox.applyDiff(rel, search, replace);
+            const auth = await authorizeToolExecution({
+              permissionMode,
+              toolName: 'apply_diff',
+              summary: `apply_diff: ${rel}`,
+              requestApproval,
+              onEvent,
+            });
+            if (!auth.approved) {
+              ok = false;
+              blockedBySafety = auth.blockedBySafety;
+              output = `PERMISSION_BLOCK (${permissionMode}): ${auth.reason}`;
+            } else {
+              output = sandbox.applyDiff(rel, search, replace);
+            }
             break;
           }
           case 'grep_search': {
             const pattern = String(tc.args.pattern || '');
-            const glob = typeof tc.args.glob === 'string' ? tc.args.glob : undefined;
+            const glob =
+              typeof tc.args.glob === 'string' ? tc.args.glob : undefined;
             output = sandbox.grepSearch(pattern, glob);
             break;
           }
           case 'run_tests': {
             const testCmd =
-              typeof tc.args.test_command === 'string' && tc.args.test_command.trim()
+              typeof tc.args.test_command === 'string' &&
+              tc.args.test_command.trim()
                 ? tc.args.test_command.trim()
                 : 'npm test';
-            const blocked = sandbox.checkDestructiveCommand(testCmd);
-            if (blocked) {
+            const auth = await authorizeToolExecution({
+              permissionMode,
+              toolName: 'run_tests',
+              summary: `run_tests: ${testCmd}`,
+              command: testCmd,
+              requestApproval,
+              onEvent,
+            });
+            if (!auth.approved) {
               ok = false;
-              blockedBySafety = true;
-              output = `SAFETY_BLOCK: ${blocked}`;
+              blockedBySafety = auth.blockedBySafety;
+              output = `PERMISSION_BLOCK (${permissionMode}): ${auth.reason}`;
             } else {
               const res = await sandbox.runBash(testCmd, 30, { guarded: true });
               ok = res.exitCode === 0 && !res.timedOut;
               blockedBySafety = Boolean(res.blockedReason);
-              output = [
-                `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
-                res.stdout,
-                res.stderr,
-              ]
-                .filter(Boolean)
-                .join('\n');
+              output = runPostCommandHook(
+                [
+                  `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
+                  res.stdout,
+                  res.stderr,
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              );
             }
             break;
           }
@@ -306,16 +319,34 @@ export async function runStructuredMode(params: {
               typeof tc.args.timeout_seconds === 'number'
                 ? tc.args.timeout_seconds
                 : config.defaultCommandTimeoutSec;
-            const res = await sandbox.runBash(command, timeoutSec, { guarded: true });
-            ok = res.exitCode === 0 && !res.timedOut;
-            blockedBySafety = Boolean(res.blockedReason);
-            output = [
-              `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
-              res.stdout,
-              res.stderr,
-            ]
-              .filter(Boolean)
-              .join('\n');
+            const auth = await authorizeToolExecution({
+              permissionMode,
+              toolName: 'bash',
+              summary: `bash: ${command}`,
+              command,
+              requestApproval,
+              onEvent,
+            });
+            if (!auth.approved) {
+              ok = false;
+              blockedBySafety = auth.blockedBySafety;
+              output = `PERMISSION_BLOCK (${permissionMode}): ${auth.reason}`;
+            } else {
+              const res = await sandbox.runBash(command, timeoutSec, {
+                guarded: true,
+              });
+              ok = res.exitCode === 0 && !res.timedOut;
+              blockedBySafety = Boolean(res.blockedReason);
+              output = runPostCommandHook(
+                [
+                  `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
+                  res.stdout,
+                  res.stderr,
+                ]
+                  .filter(Boolean)
+                  .join('\n')
+              );
+            }
             break;
           }
           default: {
@@ -325,14 +356,18 @@ export async function runStructuredMode(params: {
         }
       } catch (err) {
         ok = false;
-        output = err instanceof Error ? err.message : String(err);
+        output = runPostCommandHook(
+          err instanceof Error ? err.message : String(err)
+        );
       }
 
       if (!ok) {
         errorSignature = normalizeErrorSignature(output);
         const nextCount = (errorCounts.get(errorSignature) ?? 0) + 1;
         errorCounts.set(errorSignature, nextCount);
-        errorLog.push(`[Step ${step} · ${tc.name}] ${errorSignature}\n${output.slice(0, 500)}`);
+        errorLog.push(
+          `[Step ${step} · ${tc.name}] ${errorSignature}\n${output.slice(0, 500)}`
+        );
 
         if (nextCount >= config.maxRetries) {
           const workspaceDiff = sandbox.computeDiffSince(baselineSnapshot);

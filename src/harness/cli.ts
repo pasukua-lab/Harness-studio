@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import 'dotenv/config';
+import readline from 'node:readline/promises';
 import { loadHarnessConfig } from './config.js';
 import { runHybridTask } from './router.js';
 import { SandboxWorkspace } from './sandbox.js';
-import type { RoutingPreference } from './types.js';
+import type { PermissionMode, RoutingPreference } from './types.js';
 
 function printHelp(): void {
   console.log(`
@@ -12,22 +13,52 @@ Harness Studio CLI — Hybrid Agentic Coding Harness & Task Router
 Usage:
   npm run harness -- "<task prompt>" [options]
   npm run harness -- reset-sandbox
+  npm run harness -- checkpoints
+  npm run harness -- rollback <checkpoint-id>
 
 Options:
-  --mode <auto|freehand|structured>   Routing mode (default: auto)
-  --max-retries <n>                   Same-error retry threshold before escalation (default: MAX_RETRIES or 2)
-  --sandbox <dir>                     Override SANDBOX_DIR
-  --help                              Show this help message
+  --mode <auto|freehand|structured>       Routing mode (default: auto)
+  --permission <ask|auto-safe|strict>     Permission & safety tier (default: auto-safe)
+  --yes                                   Auto-approve confirmation prompts in CLI
+  --max-retries <n>                       Same-error retry threshold before escalation (default: MAX_RETRIES or 2)
+  --sandbox <dir>                         Override SANDBOX_DIR
+  --help                                  Show this help message
 
 Environment Variables:
-  SANDBOX_DIR                         Isolated workspace directory (default: ./sandbox)
-  MAX_RETRIES                         Retry threshold before escalation (default: 2)
-  GEMINI_API_KEY                      API key for Gemini provider
-  OPENAI_API_KEY                      API key for OpenAI-compatible provider
-  ANTHROPIC_API_KEY                   API key for Anthropic provider
+  SANDBOX_DIR                             Isolated workspace directory (default: ./sandbox)
+  MAX_RETRIES                             Retry threshold before escalation (default: 2)
+  GEMINI_API_KEY                          API key for Gemini provider
+  OPENAI_API_KEY                          API key for OpenAI-compatible provider
+  ANTHROPIC_API_KEY                       API key for Anthropic provider
   FRONTIER_PROVIDER / FRONTIER_MODEL / FRONTIER_BASE_URL
   STRUCTURED_PROVIDER / STRUCTURED_MODEL / STRUCTURED_BASE_URL
 `);
+}
+
+async function promptCliApproval(request: {
+  toolName: string;
+  summary: string;
+  reason: string;
+  riskLevel: string;
+}): Promise<boolean> {
+  if (!process.stdin.isTTY) {
+    console.log(
+      `[Permission] Denied "${request.summary}" (non-interactive stdin; pass --yes to auto-approve).`
+    );
+    return false;
+  }
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    const answer = await rl.question(
+      `\n[Permission Required · ${request.riskLevel}] ${request.summary}\nReason: ${request.reason}\nApprove execution? [y/N]: `
+    );
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
 }
 
 async function main(): Promise<void> {
@@ -45,7 +76,36 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  if (args[0] === 'checkpoints') {
+    const cfg = loadHarnessConfig();
+    const sandbox = new SandboxWorkspace(cfg.sandboxDir);
+    const list = sandbox.checkpoints.listCheckpoints();
+    if (list.length === 0) {
+      console.log('No checkpoints recorded yet.');
+    } else {
+      for (const cp of list) {
+        console.log(`${cp.id}  ${cp.createdAt}  [${cp.kind}/${cp.mode}]  ${cp.fileCount} files  ${cp.label}`);
+      }
+    }
+    process.exit(0);
+  }
+
+  if (args[0] === 'rollback') {
+    const cpId = args[1];
+    if (!cpId) {
+      console.error('Usage: npm run harness -- rollback <checkpoint-id>');
+      process.exit(1);
+    }
+    const cfg = loadHarnessConfig();
+    const sandbox = new SandboxWorkspace(cfg.sandboxDir);
+    const result = sandbox.checkpoints.rollbackToCheckpoint(cpId);
+    console.log(`Rolled back to checkpoint ${result.summary.id} (${result.restoredFiles} files restored).`);
+    process.exit(0);
+  }
+
   let preference: RoutingPreference = 'auto';
+  let permissionMode: PermissionMode = 'auto-safe';
+  let autoYes = false;
   let maxRetries: number | undefined;
   const positional: string[] = [];
 
@@ -59,6 +119,16 @@ async function main(): Promise<void> {
         console.error(`Invalid --mode "${val}". Expected auto | freehand | structured.`);
         process.exit(1);
       }
+    } else if (arg === '--permission' && args[i + 1]) {
+      const val = args[++i];
+      if (val === 'ask' || val === 'auto-safe' || val === 'strict') {
+        permissionMode = val;
+      } else {
+        console.error(`Invalid --permission "${val}". Expected ask | auto-safe | strict.`);
+        process.exit(1);
+      }
+    } else if (arg === '--yes' || arg === '-y') {
+      autoYes = true;
     } else if (arg === '--max-retries' && args[i + 1]) {
       maxRetries = Number.parseInt(args[++i], 10);
     } else if (arg === '--sandbox' && args[i + 1]) {
@@ -77,12 +147,15 @@ async function main(): Promise<void> {
 
   const cfg = loadHarnessConfig();
   console.log(`\n[Harness Studio] Sandbox: ${cfg.sandboxDir}`);
+  console.log(`[Harness Studio] Permission mode: ${permissionMode}`);
   console.log(`[Harness Studio] Warning: Directory confinement is active; use Docker/gVisor/Firecracker for untrusted workloads.\n`);
 
   const result = await runHybridTask({
     task,
     preference,
+    permissionMode,
     maxRetries,
+    requestApproval: autoYes ? async () => true : promptCliApproval,
     onEvent: (event) => {
       switch (event.type) {
         case 'routing':
@@ -90,9 +163,24 @@ async function main(): Promise<void> {
             `[Router] Selected=${event.decision.selectedMode.toUpperCase()} (confidence=${event.decision.confidence}) :: ${event.decision.reason}`
           );
           break;
+        case 'repo_context':
+          console.log(
+            `[Repo Context] Loaded: ${event.sources.map((s) => s.filename).join(', ')}`
+          );
+          break;
+        case 'checkpoint':
+          console.log(
+            `[Checkpoint] Created ${event.checkpoint.id} (${event.checkpoint.fileCount} files)`
+          );
+          break;
+        case 'hook_blocked':
+          console.log(
+            `[Pre-Command Hook Blocked] ${event.toolName}: ${event.reason}`
+          );
+          break;
         case 'mode_start':
           console.log(
-            `\n[Mode Start] ${event.mode.toUpperCase()} using ${event.provider}:${event.model}`
+            `\n[Mode Start] ${event.mode.toUpperCase()} (${event.permissionMode}) using ${event.provider}:${event.model}`
           );
           break;
         case 'compaction':

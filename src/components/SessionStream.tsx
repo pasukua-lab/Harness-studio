@@ -19,6 +19,7 @@ import type { HarnessTurn, StarterScenario } from '../lib/sessions';
 import { STARTER_SCENARIOS } from '../lib/sessions';
 import type {
   ModelEndpointConfig,
+  RepoContextSource,
   RoutingPreference,
   StepTelemetry,
   ToolCallTrace,
@@ -28,6 +29,7 @@ interface SessionStreamProps {
   turns: HarnessTurn[];
   isRunning: boolean;
   sandboxDir: string;
+  repoContextSources: RepoContextSource[];
   frontierModel: ModelEndpointConfig;
   structuredModel: ModelEndpointConfig;
   needsAuthBanner: boolean;
@@ -36,6 +38,8 @@ interface SessionStreamProps {
   onSelectScenario: (scenario: StarterScenario) => void;
   onInspectFiles: () => void;
   onInspectDiff: () => void;
+  onRespondApproval: (approvalId: string, approved: boolean) => Promise<void>;
+  onRollbackCheckpoint: (checkpointId: string) => Promise<void>;
 }
 
 function formatDuration(ms: number): string {
@@ -117,6 +121,8 @@ function TurnTimelineItem({
   frontierModel,
   onInspectFiles,
   onInspectDiff,
+  onRespondApproval,
+  onRollbackCheckpoint,
 }: {
   turn: HarnessTurn;
   isLatestTurn: boolean;
@@ -124,6 +130,8 @@ function TurnTimelineItem({
   frontierModel: ModelEndpointConfig;
   onInspectFiles: () => void;
   onInspectDiff: () => void;
+  onRespondApproval: (approvalId: string, approved: boolean) => Promise<void>;
+  onRollbackCheckpoint: (checkpointId: string) => Promise<void>;
 }) {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [showInlineDiff, setShowInlineDiff] = useState(false);
@@ -314,6 +322,50 @@ function TurnTimelineItem({
           );
         })}
 
+        {/* Interactive Permission Approval Prompt */}
+        {turn.pendingApproval && (
+          <div className="ml-4 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-semibold text-amber-900 dark:text-amber-300">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>
+                  Permission Approval Required ({turn.pendingApproval.toolName} ·{' '}
+                  {turn.pendingApproval.riskLevel})
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-amber-800 dark:text-amber-400">
+                {turn.permissionMode || 'ask'}
+              </span>
+            </div>
+            <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-white dark:bg-zinc-950 px-3 py-2 text-xs font-mono text-zinc-900 dark:text-zinc-100 break-words">
+              {turn.pendingApproval.summary}
+            </div>
+            <p className="text-xs text-amber-900 dark:text-amber-200/90">
+              {turn.pendingApproval.reason}
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  void onRespondApproval(turn.pendingApproval!.approvalId, true)
+                }
+                className="px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg transition-colors cursor-pointer"
+              >
+                Approve
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void onRespondApproval(turn.pendingApproval!.approvalId, false)
+                }
+                className="px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-lg transition-colors cursor-pointer"
+              >
+                Deny
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Auto-Escalation Handoff */}
         {turn.escalation?.triggered && (
           <div className="ml-4 rounded-xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 p-4 space-y-2.5">
@@ -393,6 +445,18 @@ function TurnTimelineItem({
               </div>
 
               <div className="flex items-center gap-3">
+                {turn.completion.checkpointId &&
+                  turn.completion.workspaceDiff !== '(No file modifications)' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onRollbackCheckpoint(turn.completion!.checkpointId!)
+                      }
+                      className="text-xs font-medium text-amber-800 dark:text-amber-300 hover:underline underline-offset-2 cursor-pointer"
+                    >
+                      Rollback Checkpoint
+                    </button>
+                  )}
                 <button
                   type="button"
                   onClick={() => setShowInlineDiff((v) => !v)}
@@ -437,6 +501,7 @@ export function SessionStream({
   turns,
   isRunning,
   sandboxDir,
+  repoContextSources,
   frontierModel,
   structuredModel,
   needsAuthBanner,
@@ -445,6 +510,8 @@ export function SessionStream({
   onSelectScenario,
   onInspectFiles,
   onInspectDiff,
+  onRespondApproval,
+  onRollbackCheckpoint,
 }: SessionStreamProps) {
   return (
     <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-6">
@@ -457,9 +524,7 @@ export function SessionStream({
                 <span className="font-semibold text-zinc-900 dark:text-zinc-100">
                   Credentials needed for {activeProviderLabel}:
                 </span>{' '}
-                Add a browser BYOK key, configure your local{' '}
-                <code className="font-mono">.env</code>, or pick a local CLI
-                subscription / offline Ollama model.
+                Add a browser BYOK key (or custom local <code className="font-mono">BASE_URL</code> with placeholder <code className="font-mono">local</code>), configure <code className="font-mono">.env</code>, or pick a local CLI subscription.
               </div>
             </div>
             <button
@@ -475,9 +540,17 @@ export function SessionStream({
         {turns.length === 0 ? (
           <div className="py-8 sm:py-14 space-y-8">
             <div className="space-y-2.5">
-              <div className="flex items-center gap-2 text-xs font-mono text-zinc-500 dark:text-zinc-400">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-zinc-500 dark:text-zinc-400">
                 <FolderGit2 className="w-3.5 h-3.5 text-[#d97757]" />
                 <span className="truncate">{sandboxDir}</span>
+                {repoContextSources.length > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-emerald-700 dark:text-emerald-400">
+                      Context: {repoContextSources.map((s) => s.filename).join(', ')}
+                    </span>
+                  </>
+                )}
               </div>
               <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
                 What would you like to build or debug?
@@ -532,6 +605,8 @@ export function SessionStream({
                 frontierModel={frontierModel}
                 onInspectFiles={onInspectFiles}
                 onInspectDiff={onInspectDiff}
+                onRespondApproval={onRespondApproval}
+                onRollbackCheckpoint={onRollbackCheckpoint}
               />
             ))}
           </div>

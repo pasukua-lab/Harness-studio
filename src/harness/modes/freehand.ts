@@ -1,16 +1,20 @@
+import { smartCompactContext } from '../compaction.js';
+import { authorizeToolExecution, runPostCommandHook } from '../permissions.js';
 import { buildFreeHandSystemPrompt } from '../prompts.js';
 import { estimateMessagesTokens } from '../providers/index.js';
+import type { SandboxWorkspace } from '../sandbox.js';
 import type {
+  ApprovalDecisionHandler,
   ChatMessage,
   EscalationPayload,
   HarnessConfig,
   HarnessEvent,
   ModelProvider,
+  PermissionMode,
   StepTelemetry,
   TokenUsage,
   ToolDefinition,
 } from '../types.js';
-import type { SandboxWorkspace } from '../sandbox.js';
 
 const FREEHAND_TOOLS: ToolDefinition[] = [
   {
@@ -49,11 +53,25 @@ export async function runFreeHandMode(params: {
   provider: ModelProvider;
   sandbox: SandboxWorkspace;
   config: HarnessConfig;
+  permissionMode?: PermissionMode;
+  baselineSnapshot?: Map<string, string>;
   escalation?: EscalationPayload;
+  requestApproval?: ApprovalDecisionHandler;
   onEvent?: (event: HarnessEvent) => void;
   signal?: AbortSignal;
 }): Promise<FreeHandRunResult> {
-  const { task, provider, sandbox, config, escalation, onEvent, signal } = params;
+  const {
+    task,
+    provider,
+    sandbox,
+    config,
+    permissionMode = 'auto-safe',
+    baselineSnapshot,
+    escalation,
+    requestApproval,
+    onEvent,
+    signal,
+  } = params;
   const runStart = Date.now();
   const steps: StepTelemetry[] = [];
   const cumulative: TokenUsage = {
@@ -62,11 +80,17 @@ export async function runFreeHandMode(params: {
     estimatedCostUsd: 0,
   };
 
+  const repoContext = sandbox.loadRepoContext();
+  if (!escalation && repoContext.sources.length > 0) {
+    onEvent?.({ type: 'repo_context', sources: repoContext.sources });
+  }
+
   onEvent?.({
     type: 'mode_start',
     mode: 'freehand',
     model: provider.config.model,
     provider: provider.config.provider,
+    permissionMode,
   });
 
   const initialPrompt = escalation
@@ -90,34 +114,49 @@ export async function runFreeHandMode(params: {
       ].join('\n')
     : task;
 
-  const messages: ChatMessage[] = [{ role: 'user', content: initialPrompt }];
+  let messages: ChatMessage[] = [{ role: 'user', content: initialPrompt }];
   let lastHistory = sandbox.readHistory();
   let finalSummary = '';
+  const recentErrors: string[] = escalation ? [...escalation.errorLog] : [];
 
   for (let step = 1; step <= config.freehandMaxSteps; step++) {
     if (signal?.aborted) {
       throw new Error('Task aborted by user.');
     }
 
-    // If message history exceeds threshold, trim older turns while relying on history.md
-    if (estimateMessagesTokens(messages) > config.compactionThresholdTokens && messages.length > 6) {
-      const head = messages[0];
-      const recent = messages.slice(-4);
-      messages.length = 0;
-      messages.push(
-        head,
-        {
-          role: 'user',
-          content:
-            '[Context window trimmed. Refer to the latest history.md snapshot in the system prompt and recent tool outputs.]',
-        },
-        ...recent
-      );
+    let contextCompacted = false;
+    if (
+      estimateMessagesTokens(messages) > config.compactionThresholdTokens &&
+      messages.length > 6
+    ) {
+      const activeDiff = baselineSnapshot
+        ? sandbox.computeDiffSince(baselineSnapshot)
+        : undefined;
+      const comp = smartCompactContext({
+        messages,
+        repoRulesSummary: repoContext.combinedMarkdown,
+        activeDiff,
+        recentErrors,
+      });
+      messages = comp.compacted;
+      contextCompacted = true;
+      onEvent?.({
+        type: 'compaction',
+        beforeTokens: comp.beforeTokens,
+        afterTokens: comp.afterTokens,
+        summary: comp.summary,
+        preservedRules: comp.preservedRules,
+        preservedDiff: comp.preservedDiff,
+      });
     }
 
     const stepStart = Date.now();
     const currentHistory = sandbox.readHistory();
-    const systemPrompt = buildFreeHandSystemPrompt(sandbox.rootDir, currentHistory);
+    const systemPrompt = buildFreeHandSystemPrompt(
+      sandbox.rootDir,
+      currentHistory,
+      repoContext.combinedMarkdown
+    );
 
     const turn = await provider.generateTurn({
       systemPrompt,
@@ -143,6 +182,7 @@ export async function runFreeHandMode(params: {
         cumulativeUsage: { ...cumulative },
         stepDurationMs,
         elapsedTotalMs: Date.now() - runStart,
+        contextCompacted,
         timestamp: new Date().toISOString(),
       };
       steps.push(telemetry);
@@ -170,6 +210,7 @@ export async function runFreeHandMode(params: {
       const tStart = Date.now();
       let ok = true;
       let output = '';
+      let blockedBySafety = false;
 
       if (tc.name !== 'bash') {
         ok = false;
@@ -185,16 +226,40 @@ export async function runFreeHandMode(params: {
           ok = false;
           output = 'Error: command cannot be empty.';
         } else {
-          const res = await sandbox.runBash(command, timeoutSec, { guarded: false });
-          ok = res.exitCode === 0 && !res.timedOut;
-          output = [
-            `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
-            res.stdout ? `stdout:\n${res.stdout}` : '',
-            res.stderr ? `stderr:\n${res.stderr}` : '',
-          ]
-            .filter(Boolean)
-            .join('\n');
+          const auth = await authorizeToolExecution({
+            permissionMode,
+            toolName: 'bash',
+            summary: `bash: ${command}`,
+            command,
+            requestApproval,
+            onEvent,
+          });
+
+          if (!auth.approved) {
+            ok = false;
+            blockedBySafety = auth.blockedBySafety;
+            output = `PERMISSION_BLOCK (${permissionMode}): ${auth.reason}`;
+          } else {
+            const res = await sandbox.runBash(command, timeoutSec, {
+              guarded: true,
+            });
+            ok = res.exitCode === 0 && !res.timedOut;
+            blockedBySafety = Boolean(res.blockedReason);
+            output = runPostCommandHook(
+              [
+                `exit_code: ${res.exitCode}${res.timedOut ? ' (TIMED OUT)' : ''}`,
+                res.stdout ? `stdout:\n${res.stdout}` : '',
+                res.stderr ? `stderr:\n${res.stderr}` : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            );
+          }
         }
+      }
+
+      if (!ok) {
+        recentErrors.push(`[Step ${step}] ${output.slice(0, 240)}`);
       }
 
       const nextHistory = sandbox.readHistory();
@@ -215,6 +280,7 @@ export async function runFreeHandMode(params: {
         name: tc.name,
         args: tc.args,
         ok,
+        blockedBySafety,
         outputPreview: output.slice(0, 600),
         durationMs: Date.now() - tStart,
       });
@@ -234,6 +300,7 @@ export async function runFreeHandMode(params: {
       cumulativeUsage: { ...cumulative },
       stepDurationMs,
       elapsedTotalMs: Date.now() - runStart,
+      contextCompacted,
       historyFileUpdated: historyUpdated,
       timestamp: new Date().toISOString(),
     };

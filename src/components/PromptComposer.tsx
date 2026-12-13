@@ -1,9 +1,10 @@
-import { ArrowUp, Cpu, Square } from 'lucide-react';
+import { ArrowUp, Cpu, ShieldCheck, Square } from 'lucide-react';
 import type { KeyboardEvent } from 'react';
 import type {
   CliSessionStatus,
   LocalEndpointStatus,
   ModelEndpointConfig,
+  PermissionMode,
   RoutingDecision,
   RoutingPreference,
 } from '../types/ui';
@@ -13,6 +14,8 @@ interface PromptComposerProps {
   onTaskChange: (value: string) => void;
   preference: RoutingPreference;
   onPreferenceChange: (pref: RoutingPreference) => void;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
   maxRetries: number;
   onMaxRetriesChange: (n: number) => void;
   routePreview: RoutingDecision | null;
@@ -34,6 +37,8 @@ export function PromptComposer({
   onTaskChange,
   preference,
   onPreferenceChange,
+  permissionMode,
+  onPermissionModeChange,
   maxRetries,
   onMaxRetriesChange,
   routePreview,
@@ -133,6 +138,30 @@ export function PromptComposer({
                 )}
               </div>
 
+              {/* Permission Tier Selector */}
+              <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/60 px-2 py-1">
+                <ShieldCheck className="w-3 h-3 text-zinc-500 dark:text-zinc-400 shrink-0" />
+                <select
+                  aria-label="Permission mode"
+                  disabled={isRunning}
+                  value={permissionMode}
+                  onChange={(e) =>
+                    onPermissionModeChange(e.target.value as PermissionMode)
+                  }
+                  className="bg-transparent text-[11px] font-mono text-zinc-800 dark:text-zinc-200 focus:outline-none cursor-pointer"
+                >
+                  <option value="auto-safe" className="dark:bg-zinc-900">
+                    auto-safe
+                  </option>
+                  <option value="ask" className="dark:bg-zinc-900">
+                    ask
+                  </option>
+                  <option value="strict" className="dark:bg-zinc-900">
+                    strict (read-only)
+                  </option>
+                </select>
+              </div>
+
               {/* Active Model Quick Switcher */}
               <div className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/60 px-2 py-1">
                 <Cpu className="w-3 h-3 text-zinc-500 dark:text-zinc-400 shrink-0" />
@@ -143,11 +172,12 @@ export function PromptComposer({
                     presets.find(
                       (p) =>
                         p.provider === activeModel.provider &&
-                        p.model === activeModel.model
+                        p.model === activeModel.model &&
+                        (p.baseUrl || '') === (activeModel.baseUrl || '')
                     )?.id ?? ''
                   }
                   onChange={(e) => handleQuickModelChange(e.target.value)}
-                  className="bg-transparent text-[11px] font-mono text-zinc-800 dark:text-zinc-200 focus:outline-none max-w-[190px] cursor-pointer"
+                  className="bg-transparent text-[11px] font-mono text-zinc-800 dark:text-zinc-200 focus:outline-none max-w-[170px] cursor-pointer"
                 >
                   <option value="" disabled>
                     {activeModel.model}
@@ -169,13 +199,13 @@ export function PromptComposer({
                       </option>
                     ))}
                   <option value="__open_auth__" className="dark:bg-zinc-900">
-                    Configure BYOK &amp; Local Models...
+                    Configure BYOK &amp; BASE_URL...
                   </option>
                 </select>
               </div>
 
               {/* Max Retries */}
-              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-400 px-1.5">
+              <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-400 px-1">
                 <span className="whitespace-nowrap">Retries</span>
                 <select
                   value={maxRetries}

@@ -1,7 +1,10 @@
 import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
-import type { SandboxFileEntry } from './types.js';
+import { CheckpointManager } from './checkpoints.js';
+import { evaluatePreCommandHook } from './permissions.js';
+import { loadRepositoryContext } from './repoContext.js';
+import type { RepositoryContextPayload, SandboxFileEntry } from './types.js';
 
 const STARTER_FILES: Record<string, string> = {
   'package.json': JSON.stringify(
@@ -126,6 +129,14 @@ Use this file in FreeHand Mode to track discoveries, completed edits, test resul
 - Key modules: \`src/pricing.mjs\`, \`src/inventory.mjs\`
 - Test suite: \`tests/pricing.test.mjs\`
 `,
+
+  'HARNESS.md': `# Repository Rules & Agent Guidelines
+
+- Runtime: Node.js ESM (\`.mjs\`) with zero external runtime dependencies.
+- Verification: Always run \`npm test\` (\`node --test tests/*.test.mjs\`) after editing source or test files.
+- Code style: Validate numeric inputs with \`RangeError\` / \`TypeError\` and keep currency math rounded via \`roundCents\`.
+- Safety: Never commit secrets or modify files outside the workspace root.
+`,
 };
 
 const DESTRUCTIVE_PATTERNS: Array<{ pattern: RegExp; reason: string }> = [
@@ -157,10 +168,21 @@ const SENSITIVE_ENV_KEYS = new Set([
 
 export class SandboxWorkspace {
   public readonly rootDir: string;
+  public readonly checkpoints: CheckpointManager;
 
   constructor(sandboxDir: string) {
     this.rootDir = path.resolve(sandboxDir);
+    this.checkpoints = new CheckpointManager(
+      this.rootDir,
+      (rel) => this.resolveSafePath(rel),
+      () => this.snapshotTextFiles(),
+      () => this.listFiles()
+    );
     this.ensureInitialized();
+  }
+
+  loadRepoContext(): RepositoryContextPayload {
+    return loadRepositoryContext(this.rootDir, (rel) => this.resolveSafePath(rel));
   }
 
   ensureInitialized(): void {
@@ -239,7 +261,7 @@ export class SandboxWorkspace {
       const items = fs.readdirSync(dir, { withFileTypes: true });
       items.sort((a, b) => a.name.localeCompare(b.name));
       for (const item of items) {
-        if (item.name === 'node_modules' || item.name === '.git') continue;
+        if (item.name === 'node_modules' || item.name === '.git' || item.name === '.harness') continue;
         const full = path.join(dir, item.name);
         const rel = path.relative(this.rootDir, full).replace(/\\/g, '/');
         if (item.isDirectory()) {
@@ -372,6 +394,10 @@ export class SandboxWorkspace {
   }
 
   checkDestructiveCommand(command: string): string | null {
+    const pre = evaluatePreCommandHook(command);
+    if (!pre.allowed) {
+      return pre.reason || 'Command blocked by pre-command hook.';
+    }
     for (const rule of DESTRUCTIVE_PATTERNS) {
       if (rule.pattern.test(command)) {
         return rule.reason;
