@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { classifyTaskRouteOffline } from '../lib/offlineCache.js';
 import {
   getModelAuthMode,
   isCliSubscriptionProvider,
@@ -303,12 +304,32 @@ test('Security hygiene: rejects placeholder env keys, redacts leaked tokens, and
   assert.equal(scrubbed.includes('super_secret_token_987654321'), false);
   assert.ok(scrubbed.includes('[REDACTED]'));
 
-  assert.throws(() => validateEndpointUrl('https://[::1]/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
-  assert.throws(() => validateEndpointUrl('https://[::ffff:127.0.0.1]/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
-  assert.throws(() => validateEndpointUrl('https://100.64.0.10/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
-  assert.throws(() => validateEndpointUrl('https://169.254.169.254/latest'), /Blocked metadata/);
-  assert.throws(() => validateEndpointUrl('https://[fe80::1]/v1'), /Blocked metadata/);
-  assert.equal(validateEndpointUrl('https://api.openai.com/v1').hostname, 'api.openai.com');
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevAllowLocal = process.env.ALLOW_LOCAL_MODEL_ENDPOINTS;
+  try {
+    // Local dev mode allows loopback Ollama/LM Studio endpoints out of the box
+    process.env.NODE_ENV = 'development';
+    delete process.env.ALLOW_LOCAL_MODEL_ENDPOINTS;
+    assert.equal(validateEndpointUrl('http://localhost:11434/v1').port, '11434');
+    assert.equal(validateEndpointUrl('http://127.0.0.1:1234/v1').port, '1234');
+
+    // Production hosting blocks loopback/private/IPv6-mapped endpoints unless explicitly opted in
+    process.env.NODE_ENV = 'production';
+    assert.throws(() => validateEndpointUrl('https://[::1]/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
+    assert.throws(() => validateEndpointUrl('https://[::ffff:127.0.0.1]/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
+    assert.throws(() => validateEndpointUrl('https://100.64.0.10/v1'), /ALLOW_LOCAL_MODEL_ENDPOINTS/);
+    assert.throws(() => validateEndpointUrl('https://169.254.169.254/latest'), /Blocked metadata/);
+    assert.throws(() => validateEndpointUrl('https://[fe80::1]/v1'), /Blocked metadata/);
+    assert.equal(validateEndpointUrl('https://api.openai.com/v1').hostname, 'api.openai.com');
+  } finally {
+    if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = prevNodeEnv;
+    if (prevAllowLocal === undefined) delete process.env.ALLOW_LOCAL_MODEL_ENDPOINTS;
+    else process.env.ALLOW_LOCAL_MODEL_ENDPOINTS = prevAllowLocal;
+  }
+
+  const offlineRoute = classifyTaskRouteOffline('Refactor pricing across all files', 'auto');
+  assert.equal(offlineRoute.selectedMode, 'freehand');
 });
 
 test('CLI subscription providers resolve cleanly without BYOK keys and detectCliSubscriptions returns safe booleans', async () => {

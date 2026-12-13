@@ -68,3 +68,13 @@ export interface RunCompletionState {
   totalDurationMs: number;
   workspaceDiff: string;
 }
+
+export interface LocalEndpointStatus {
+  id: string;
+  label: string;
+  baseUrl: string;
+  available: boolean;
+  models: string[];
+}
+
+export type ToolCallTrace = StepTelemetry['toolCalls'][number];

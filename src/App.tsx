@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Moon,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Sun,
+} from 'lucide-react';
+import { AppSidebar } from './components/AppSidebar';
 import { ByokAuthModal } from './components/ByokAuthModal';
-import { IsolationView } from './components/IsolationView';
-import { ProvidersView } from './components/ProvidersView';
-import { WorkbenchView } from './components/WorkbenchView';
-import { WorkspaceView } from './components/WorkspaceView';
+import { InspectorDrawer, type InspectorTab } from './components/InspectorDrawer';
+import { PromptComposer } from './components/PromptComposer';
+import { SessionStream } from './components/SessionStream';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   isCliSubscriptionProvider,
   loadByokKeys,
@@ -12,48 +20,84 @@ import {
   type ByokApiProvider,
   type ByokKeyMap,
 } from './lib/byok';
+import {
+  classifyTaskRouteOffline,
+  loadOfflineCache,
+  OFFLINE_DEFAULT_CONFIG,
+  OFFLINE_DEFAULT_FILE_CONTENTS,
+  OFFLINE_DEFAULT_FILES,
+  OFFLINE_DEFAULT_HISTORY,
+  saveOfflineCache,
+} from './lib/offlineCache';
+import {
+  createEmptySession,
+  deriveSessionTitle,
+  loadSavedSessions,
+  persistSessions,
+  type HarnessSession,
+  type HarnessTurn,
+  type StarterScenario,
+} from './lib/sessions';
 import type {
   CliSessionStatus,
   CliSubscriptionProviderKind,
-  CompactionNotice,
-  EscalationPayload,
   ExecutionMode,
   HarnessEvent,
+  LocalEndpointStatus,
   ModelEndpointConfig,
   RoutingDecision,
   RoutingPreference,
-  RunCompletionState,
   SandboxFileEntry,
   ServerConfigPayload,
-  StepTelemetry,
 } from './types/ui';
 
-type ActiveTab = 'workbench' | 'workspace' | 'providers' | 'isolation';
+const THEME_STORAGE_KEY = 'harness_studio_theme_v1';
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('workbench');
+  const isOnline = useOnlineStatus();
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+  });
+
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('telemetry');
+  const [selectedFilePath, setSelectedFilePath] =
+    useState<string>('src/pricing.mjs');
+
+  const [serverReachable, setServerReachable] = useState<boolean>(true);
   const [config, setConfig] = useState<ServerConfigPayload | null>(null);
   const [cliSessions, setCliSessions] = useState<CliSessionStatus[]>([]);
-  const [frontierModel, setFrontierModel] = useState<ModelEndpointConfig | null>(null);
-  const [structuredModel, setStructuredModel] = useState<ModelEndpointConfig | null>(null);
+  const [localEndpoints, setLocalEndpoints] = useState<LocalEndpointStatus[]>(
+    []
+  );
+  const [frontierModel, setFrontierModel] =
+    useState<ModelEndpointConfig | null>(null);
+  const [structuredModel, setStructuredModel] =
+    useState<ModelEndpointConfig | null>(null);
   const [maxRetries, setMaxRetries] = useState<number>(2);
 
   const [byokKeys, setByokKeys] = useState<ByokKeyMap>(() => loadByokKeys());
   const [byokModalOpen, setByokModalOpen] = useState<boolean>(false);
 
-  const [task, setTask] = useState<string>(
-    'Add unit tests in tests/pricing.test.mjs covering negative unitPrice validation and zero-item carts, then run tests to verify.'
+  const [sessions, setSessions] = useState<HarnessSession[]>(() =>
+    loadSavedSessions()
   );
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => {
+    const loaded = loadSavedSessions();
+    return loaded[0]?.id ?? createEmptySession().id;
+  });
+
+  const [task, setTask] = useState<string>('');
   const [preference, setPreference] = useState<RoutingPreference>('auto');
-  const [routePreview, setRoutePreview] = useState<RoutingDecision | null>(null);
+  const [routePreview, setRoutePreview] = useState<RoutingDecision | null>(
+    null
+  );
 
   const [isRunning, setIsRunning] = useState(false);
   const [activeMode, setActiveMode] = useState<ExecutionMode | null>(null);
-  const [steps, setSteps] = useState<StepTelemetry[]>([]);
-  const [compactions, setCompactions] = useState<CompactionNotice[]>([]);
-  const [escalation, setEscalation] = useState<EscalationPayload | null>(null);
-  const [completion, setCompletion] = useState<RunCompletionState | null>(null);
-  const [runError, setRunError] = useState<string | null>(null);
 
   const [sandboxFiles, setSandboxFiles] = useState<SandboxFileEntry[]>([]);
   const [historyContent, setHistoryContent] = useState<string>('');
@@ -62,18 +106,68 @@ export default function App() {
   const abortRef = useRef<AbortController | null>(null);
   const stepsCountRef = useRef<number>(0);
 
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      window.localStorage.setItem(
+        THEME_STORAGE_KEY,
+        darkMode ? 'dark' : 'light'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    persistSessions(sessions);
+  }, [sessions]);
+
+  const activeSession =
+    sessions.find((s) => s.id === activeSessionId) ?? sessions[0];
+  const latestTurn =
+    activeSession?.turns[activeSession.turns.length - 1] ?? null;
+
+  const updateTurnInSession = useCallback(
+    (
+      sessionId: string,
+      turnId: string,
+      updater: (turn: HarnessTurn) => HarnessTurn
+    ) => {
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.id !== sessionId) return s;
+          return {
+            ...s,
+            updatedAt: new Date().toISOString(),
+            turns: s.turns.map((t) => (t.id === turnId ? updater(t) : t)),
+          };
+        })
+      );
+    },
+    []
+  );
+
   const refreshSandbox = useCallback(async () => {
     try {
       const res = await fetch('/api/sandbox/files');
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('Sandbox unavailable');
       const data = (await res.json()) as {
         files: SandboxFileEntry[];
         history: string;
       };
       setSandboxFiles(data.files);
       setHistoryContent(data.history);
+      setServerReachable(true);
+      saveOfflineCache({ files: data.files, history: data.history });
     } catch {
-      // Ignore transient refresh failure
+      const cached = loadOfflineCache();
+      setSandboxFiles(cached.files ?? OFFLINE_DEFAULT_FILES);
+      setHistoryContent(cached.history ?? OFFLINE_DEFAULT_HISTORY);
     }
   }, []);
 
@@ -84,28 +178,58 @@ export default function App() {
       const data = (await res.json()) as { cliSessions: CliSessionStatus[] };
       setCliSessions(data.cliSessions);
     } catch {
-      // Ignore transient refresh failure
+      // Offline / local server unavailable
+    }
+  }, []);
+
+  const refreshLocalEndpoints = useCallback(async () => {
+    try {
+      const res = await fetch('/api/providers/local-status');
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        localEndpoints: LocalEndpointStatus[];
+      };
+      setLocalEndpoints(data.localEndpoints ?? []);
+    } catch {
+      // Offline / local server unavailable
     }
   }, []);
 
   useEffect(() => {
     async function init() {
-      const res = await fetch('/api/config');
-      if (res.ok) {
+      try {
+        const res = await fetch('/api/config');
+        if (!res.ok) throw new Error('Server unavailable');
         const data = (await res.json()) as ServerConfigPayload;
         setConfig(data);
         setCliSessions(data.cliSessions ?? []);
         setFrontierModel(data.frontierModel);
         setStructuredModel(data.structuredModel);
         setMaxRetries(data.maxRetries);
+        setServerReachable(true);
+        saveOfflineCache({ config: data });
+      } catch {
+        const cached = loadOfflineCache();
+        const fallback = cached.config ?? OFFLINE_DEFAULT_CONFIG;
+        setConfig(fallback);
+        setCliSessions(fallback.cliSessions ?? []);
+        setFrontierModel(fallback.frontierModel);
+        setStructuredModel(fallback.structuredModel);
+        setMaxRetries(fallback.maxRetries);
+        setServerReachable(false);
       }
       await refreshSandbox();
+      void refreshLocalEndpoints();
     }
     void init();
-  }, [refreshSandbox]);
+  }, [refreshSandbox, refreshLocalEndpoints, isOnline]);
 
   useEffect(() => {
     const timer = setTimeout(async () => {
+      if (!serverReachable) {
+        setRoutePreview(classifyTaskRouteOffline(task, preference));
+        return;
+      }
       try {
         const res = await fetch('/api/route/preview', {
           method: 'POST',
@@ -115,29 +239,74 @@ export default function App() {
         if (res.ok) {
           const decision = (await res.json()) as RoutingDecision;
           setRoutePreview(decision);
+        } else {
+          setRoutePreview(classifyTaskRouteOffline(task, preference));
         }
       } catch {
-        // Ignore preview error
+        setRoutePreview(classifyTaskRouteOffline(task, preference));
       }
-    }, 120);
+    }, 100);
     return () => clearTimeout(timer);
-  }, [task, preference]);
+  }, [task, preference, serverReachable]);
 
   const handleSaveByokKeys = (next: ByokKeyMap) => {
     setByokKeys(next);
     saveByokKeys(next);
   };
 
-  const handleSelectCliSubscription = (provider: CliSubscriptionProviderKind) => {
+  const handleSelectCliSubscription = (
+    provider: CliSubscriptionProviderKind
+  ) => {
     const preset = config?.presets.find((p) => p.provider === provider);
     if (!preset) return;
     setFrontierModel({ ...preset });
     setStructuredModel({ ...preset });
   };
 
+  const handleSelectLocalModel = (
+    endpoint: LocalEndpointStatus,
+    modelOverride?: string
+  ) => {
+    const chosenModel =
+      modelOverride ||
+      endpoint.models[0] ||
+      (endpoint.id === 'ollama' ? 'qwen2.5-coder:14b' : 'local-model');
+    const cfg: ModelEndpointConfig = {
+      id: `local-${endpoint.id}`,
+      label: `Offline ${endpoint.label} (${chosenModel})`,
+      provider: 'openai-compatible',
+      model: chosenModel,
+      baseUrl: endpoint.baseUrl,
+      apiKeySlot: 'NONE',
+      inputCostPerMillion: 0,
+      outputCostPerMillion: 0,
+      maxContextTokens: 32768,
+    };
+    setFrontierModel(cfg);
+    setStructuredModel(cfg);
+  };
+
+  const handleApplyPresetToTarget = (preset: ModelEndpointConfig) => {
+    if (routePreview?.selectedMode === 'freehand') {
+      setFrontierModel({ ...preset });
+    } else {
+      setStructuredModel({ ...preset });
+    }
+  };
+
   const handleResetSandbox = async () => {
     setResettingSandbox(true);
     try {
+      if (!serverReachable) {
+        setSandboxFiles(OFFLINE_DEFAULT_FILES);
+        setHistoryContent(OFFLINE_DEFAULT_HISTORY);
+        saveOfflineCache({
+          files: OFFLINE_DEFAULT_FILES,
+          history: OFFLINE_DEFAULT_HISTORY,
+          fileContents: OFFLINE_DEFAULT_FILE_CONTENTS,
+        });
+        return;
+      }
       const res = await fetch('/api/sandbox/reset', { method: 'POST' });
       if (res.ok) {
         const data = (await res.json()) as {
@@ -146,6 +315,7 @@ export default function App() {
         };
         setSandboxFiles(data.files);
         setHistoryContent(data.history);
+        saveOfflineCache({ files: data.files, history: data.history });
       }
     } finally {
       setResettingSandbox(false);
@@ -153,15 +323,42 @@ export default function App() {
   };
 
   const handleSaveHistory = async (content: string) => {
+    saveOfflineCache({
+      history: content,
+      fileContents: { 'history.md': content },
+    });
+    setHistoryContent(content);
+    if (!serverReachable) {
+      return;
+    }
     const res = await fetch('/api/sandbox/history', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content }),
     });
     if (!res.ok) {
-      throw new Error('Failed to save history.md');
+      throw new Error('Saved locally in browser cache (server sync failed)');
     }
-    setHistoryContent(content);
+  };
+
+  const handleNewSession = () => {
+    if (isRunning) return;
+    const fresh = createEmptySession();
+    setSessions((prev) => [fresh, ...prev]);
+    setActiveSessionId(fresh.id);
+    setTask('');
+    setMobileSidebarOpen(false);
+  };
+
+  const handleDeleteSession = (id: string) => {
+    if (isRunning || sessions.length <= 1) return;
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== id);
+      if (activeSessionId === id && remaining[0]) {
+        setActiveSessionId(remaining[0].id);
+      }
+      return remaining;
+    });
   };
 
   const handleStopTask = () => {
@@ -176,7 +373,6 @@ export default function App() {
   const activeByokKey = !activeIsCli
     ? byokKeys[activeProvider as ByokApiProvider]?.trim() || ''
     : '';
-
   const activeEnvConfigured = Boolean(
     config &&
       !config.strictByok &&
@@ -184,18 +380,108 @@ export default function App() {
       config.keyStatus[targetModel.apiKeySlot]
   );
 
-  const handleRunTask = async () => {
-    if (!task.trim() || isRunning) return;
-
-    if (
+  const needsAuthBanner = Boolean(
+    targetModel &&
       !activeIsCli &&
-      targetModel?.apiKeySlot !== 'NONE' &&
+      targetModel.apiKeySlot !== 'NONE' &&
       !activeByokKey &&
       !activeEnvConfigured
+  );
+
+  const authSummaryLabel = activeIsCli
+    ? `${activeProvider} (CLI)`
+    : targetModel?.apiKeySlot === 'NONE'
+      ? `${targetModel.model} (local)`
+      : activeByokKey
+        ? `${activeProvider}: ${maskApiKey(activeByokKey)}`
+        : activeEnvConfigured
+          ? `${activeProvider}: .env`
+          : `${activeProvider}: Key needed`;
+
+  const executePrompt = async (
+    promptText: string,
+    prefToUse: RoutingPreference
+  ) => {
+    const trimmed = promptText.trim();
+    if (!trimmed || isRunning || !activeSession) return;
+
+    const currentTargetModel =
+      prefToUse === 'freehand' ||
+      (prefToUse === 'auto' && routePreview?.selectedMode === 'freehand')
+        ? frontierModel
+        : structuredModel;
+    const currentProvider = currentTargetModel?.provider ?? 'gemini';
+    const currentIsCli = isCliSubscriptionProvider(currentProvider);
+    const currentByokKey = !currentIsCli
+      ? byokKeys[currentProvider as ByokApiProvider]?.trim() || ''
+      : '';
+    const currentEnvOk = Boolean(
+      config &&
+        !config.strictByok &&
+        currentTargetModel &&
+        config.keyStatus[currentTargetModel.apiKeySlot]
+    );
+
+    const turnId = `turn-${Date.now()}`;
+    const newTurn: HarnessTurn = {
+      id: turnId,
+      createdAt: new Date().toISOString(),
+      prompt: trimmed,
+      preference: prefToUse,
+      routeDecision: routePreview,
+      activeMode: null,
+      steps: [],
+      compactions: [],
+      escalation: null,
+      completion: null,
+      runError: null,
+    };
+
+    const sessionId = activeSession.id;
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId
+          ? {
+              ...s,
+              title:
+                s.turns.length === 0 ? deriveSessionTitle(trimmed) : s.title,
+              updatedAt: new Date().toISOString(),
+              turns: [...s.turns, newTurn],
+            }
+          : s
+      )
+    );
+    setTask('');
+
+    if (!serverReachable) {
+      updateTurnInSession(sessionId, turnId, (t) => ({
+        ...t,
+        runError:
+          'Offline PWA Cache Mode: start the local Harness Studio server (npm run dev) on your machine to execute bash tools or run offline models (Ollama / LM Studio / llama.cpp).',
+      }));
+      return;
+    }
+
+    if (!isOnline && currentTargetModel?.apiKeySlot !== 'NONE') {
+      updateTurnInSession(sessionId, turnId, (t) => ({
+        ...t,
+        runError:
+          'Browser is offline. Switch to an offline local model preset (Ollama, LM Studio, or llama.cpp) or reconnect to reach cloud APIs.',
+      }));
+      setByokModalOpen(true);
+      return;
+    }
+
+    if (
+      !currentIsCli &&
+      currentTargetModel?.apiKeySlot !== 'NONE' &&
+      !currentByokKey &&
+      !currentEnvOk
     ) {
-      setRunError(
-        `Please enter your own ${activeProvider} API key, configure ${targetModel?.apiKeySlot ?? 'the key'} in .env, or select a local CLI subscription before running a task.`
-      );
+      updateTurnInSession(sessionId, turnId, (t) => ({
+        ...t,
+        runError: `Please enter your own ${currentProvider} API key, configure ${currentTargetModel?.apiKeySlot ?? 'the key'} in .env, or select a local CLI subscription / offline model.`,
+      }));
       setByokModalOpen(true);
       return;
     }
@@ -206,19 +492,14 @@ export default function App() {
 
     setIsRunning(true);
     setActiveMode(null);
-    setSteps([]);
     stepsCountRef.current = 0;
-    setCompactions([]);
-    setEscalation(null);
-    setCompletion(null);
-    setRunError(null);
 
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
-      if (activeByokKey) {
-        headers['X-BYOK-API-Key'] = activeByokKey;
+      if (currentByokKey) {
+        headers['X-BYOK-API-Key'] = currentByokKey;
       }
       if (byokKeys.gemini?.trim()) {
         headers['X-BYOK-Gemini-Key'] = byokKeys.gemini.trim();
@@ -234,8 +515,8 @@ export default function App() {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          task,
-          preference,
+          task: trimmed,
+          preference: prefToUse,
           maxRetries,
           frontierModel,
           structuredModel,
@@ -245,7 +526,10 @@ export default function App() {
 
       if (!res.ok || !res.body) {
         const errText = await res.text().catch(() => 'Failed to start task');
-        setRunError(errText);
+        updateTurnInSession(sessionId, turnId, (t) => ({
+          ...t,
+          runError: errText,
+        }));
         setIsRunning(false);
         return;
       }
@@ -278,213 +562,271 @@ export default function App() {
           switch (event.type) {
             case 'routing':
               setRoutePreview(event.decision);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                routeDecision: event.decision,
+              }));
               break;
             case 'mode_start':
               setActiveMode(event.mode);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                activeMode: event.mode,
+              }));
               break;
             case 'compaction':
-              setCompactions((prev) => [
-                ...prev,
-                {
-                  stepIndex: stepsCountRef.current,
-                  beforeTokens: event.beforeTokens,
-                  afterTokens: event.afterTokens,
-                  summary: event.summary,
-                },
-              ]);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                compactions: [
+                  ...t.compactions,
+                  {
+                    stepIndex: stepsCountRef.current,
+                    beforeTokens: event.beforeTokens,
+                    afterTokens: event.afterTokens,
+                    summary: event.summary,
+                  },
+                ],
+              }));
               break;
             case 'step':
               stepsCountRef.current += 1;
-              setSteps((prev) => [...prev, event.telemetry]);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                steps: [...t.steps, event.telemetry],
+              }));
               break;
             case 'escalation':
-              setEscalation(event.payload);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                escalation: event.payload,
+              }));
               break;
             case 'history_updated':
               setHistoryContent(event.content);
               break;
             case 'complete':
-              setCompletion({
-                success: event.success,
-                finalMode: event.finalMode,
-                escalated: event.escalated,
-                summary: event.summary,
-                blockerReport: event.blockerReport,
-                totalUsage: event.totalUsage,
-                totalDurationMs: event.totalDurationMs,
-                workspaceDiff: event.workspaceDiff,
-              });
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                completion: {
+                  success: event.success,
+                  finalMode: event.finalMode,
+                  escalated: event.escalated,
+                  summary: event.summary,
+                  blockerReport: event.blockerReport,
+                  totalUsage: event.totalUsage,
+                  totalDurationMs: event.totalDurationMs,
+                  workspaceDiff: event.workspaceDiff,
+                },
+              }));
               void refreshSandbox();
               break;
             case 'error':
-              setRunError(event.message);
+              updateTurnInSession(sessionId, turnId, (t) => ({
+                ...t,
+                runError: event.message,
+              }));
               break;
           }
         }
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
-        setRunError(err instanceof Error ? err.message : 'Run interrupted');
+        const msg = err instanceof Error ? err.message : 'Run interrupted';
+        updateTurnInSession(sessionId, turnId, (t) => ({
+          ...t,
+          runError: msg,
+        }));
       }
     } finally {
       setIsRunning(false);
     }
   };
 
-  return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="bg-white border-b border-slate-200 px-6 py-4">
-        <div className="max-w-[1360px] mx-auto flex items-center justify-between gap-8">
-          <a
-            href="#workbench"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('workbench');
-            }}
-            className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
-          >
-            Harness Studio
-          </a>
+  const handleSelectScenario = (scenario: StarterScenario) => {
+    setTask(scenario.prompt);
+    setPreference(scenario.preference);
+  };
 
-          <nav
-            aria-label="Primary navigation"
-            className="flex items-center gap-7 text-sm font-medium text-slate-600 overflow-x-auto"
-          >
-            {(
-              [
-                ['workbench', 'Workbench'],
-                ['workspace', 'Workspace'],
-                ['providers', 'Providers'],
-                ['isolation', 'Isolation'],
-              ] as Array<[ActiveTab, string]>
-            ).map(([id, label]) => (
+  return (
+    <div className="h-screen overflow-hidden bg-[#faf9f7] dark:bg-[#111113] text-zinc-900 dark:text-zinc-100 flex">
+      {/* Left Claude Code Sidebar */}
+      <AppSidebar
+        open={sidebarOpen || mobileSidebarOpen}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onCollapseDesktop={() => setSidebarOpen(false)}
+        sessions={sessions}
+        activeSessionId={activeSession?.id ?? ''}
+        onSelectSession={setActiveSessionId}
+        onNewSession={handleNewSession}
+        onDeleteSession={handleDeleteSession}
+        sandboxDir={config?.sandboxDir ?? 'sandbox'}
+        files={sandboxFiles}
+        selectedFilePath={selectedFilePath}
+        onSelectFile={(filePath) => {
+          setSelectedFilePath(filePath);
+          setInspectorTab('files');
+          setInspectorOpen(true);
+        }}
+        onRefreshSandbox={refreshSandbox}
+        onResetSandbox={handleResetSandbox}
+        resettingSandbox={resettingSandbox}
+        isRunning={isRunning}
+        isOnline={isOnline}
+        serverReachable={serverReachable}
+        authSummaryLabel={authSummaryLabel}
+        onOpenByokModal={() => setByokModalOpen(true)}
+      />
+
+      {/* Center Session Viewport */}
+      <div className="flex-1 min-w-0 flex flex-col h-full">
+        {/* Compact Claude Code Top Session Header */}
+        <header className="h-12 px-4 sm:px-6 border-b border-zinc-200 dark:border-zinc-800 bg-[#faf9f7] dark:bg-[#111113] flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {(!sidebarOpen || !mobileSidebarOpen) && (
               <button
-                key={id}
                 type="button"
-                onClick={() => setActiveTab(id)}
-                className={`py-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 ${
-                  activeTab === id
-                    ? 'text-slate-900 border-slate-900'
-                    : 'text-slate-600 border-transparent hover:text-slate-900'
+                onClick={() => {
+                  setSidebarOpen(true);
+                  setMobileSidebarOpen(true);
+                }}
+                aria-label="Open sidebar"
+                className={`p-1.5 text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 rounded-md hover:bg-zinc-200/60 dark:hover:bg-zinc-800 cursor-pointer ${
+                  sidebarOpen ? 'lg:hidden' : ''
                 }`}
               >
-                {label}
+                <PanelLeftOpen className="w-4 h-4" />
               </button>
-            ))}
-          </nav>
+            )}
+            <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+              {activeSession?.title || 'New Session'}
+            </span>
+            {routePreview && (
+              <span className="hidden md:inline text-xs font-mono text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
+                ·{' '}
+                {routePreview.selectedMode === 'freehand'
+                  ? 'FreeHand'
+                  : 'Structured'}
+              </span>
+            )}
+          </div>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              disabled={isRunning || resettingSandbox}
-              onClick={() => void handleResetSandbox()}
-              className="px-4 py-2 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:bg-slate-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => setDarkMode((prev) => !prev)}
+              aria-label={darkMode ? 'Switch to light mode' : 'Switch to dark mode'}
+              className="p-1.5 text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 rounded-md hover:bg-zinc-200/60 dark:hover:bg-zinc-800 cursor-pointer"
             >
-              {resettingSandbox ? 'Resetting...' : 'Reset Sandbox'}
+              {darkMode ? (
+                <Sun className="w-4 h-4" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setInspectorOpen((prev) => !prev)}
+              aria-label={inspectorOpen ? 'Hide inspector' : 'Show inspector'}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-300 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {inspectorOpen ? (
+                <PanelRightClose className="w-3.5 h-3.5" />
+              ) : (
+                <PanelRightOpen className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">Inspector</span>
             </button>
           </div>
-        </div>
-      </header>
-
-      <main className="flex-1 w-full max-w-[1360px] mx-auto px-6 py-8 space-y-6">
-        {/* Open-Access BYOK & CLI Subscription Auth Strip */}
-        <div className="bg-white border border-slate-200 rounded-xl px-5 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
-          <div className="flex flex-wrap items-center gap-2 text-slate-600">
-            <span className="font-semibold text-emerald-700">
-              Free Public Access
-            </span>
-            <span aria-hidden="true" className="text-slate-300">
-              ·
-            </span>
-            <span>BYOK & User Subscriptions</span>
-            <span aria-hidden="true" className="text-slate-300">
-              ·
-            </span>
-            <span className="font-mono text-slate-700">
-              {activeIsCli
-                ? `${activeProvider} (user subscription)`
-                : targetModel?.apiKeySlot === 'NONE'
-                  ? 'Local endpoint (no key)'
-                  : activeByokKey
-                    ? `${activeProvider}: ${maskApiKey(activeByokKey)}`
-                    : activeEnvConfigured
-                      ? `${activeProvider}: .env (${targetModel?.apiKeySlot})`
-                      : `${activeProvider}: Key or .env needed`}
-            </span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setByokModalOpen(true)}
-            className="text-xs font-medium text-slate-800 hover:text-slate-950 underline underline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Configure BYOK & Subscriptions
-          </button>
-        </div>
+        </header>
 
         {!config || !frontierModel || !structuredModel ? (
-          <div className="bg-white border border-slate-200 rounded-xl p-8 space-y-4">
-            <div className="h-5 w-48 bg-slate-100 rounded animate-pulse" />
-            <div className="h-4 w-96 bg-slate-100 rounded animate-pulse" />
+          <div className="flex-1 p-8 max-w-3xl mx-auto w-full space-y-4">
+            <div className="h-6 w-64 bg-zinc-200/70 dark:bg-zinc-800 rounded" />
+            <div className="h-4 w-96 bg-zinc-200/50 dark:bg-zinc-800/70 rounded" />
           </div>
-        ) : activeTab === 'workbench' ? (
-          <WorkbenchView
-            task={task}
-            onTaskChange={setTask}
-            preference={preference}
-            onPreferenceChange={setPreference}
-            maxRetries={maxRetries}
-            onMaxRetriesChange={setMaxRetries}
-            routePreview={routePreview}
-            frontierModel={frontierModel}
-            structuredModel={structuredModel}
-            byokKeys={byokKeys}
-            keyStatus={config.keyStatus}
-            strictByok={config.strictByok}
-            onOpenByokModal={() => setByokModalOpen(true)}
-            isRunning={isRunning}
-            activeMode={activeMode}
-            steps={steps}
-            compactions={compactions}
-            escalation={escalation}
-            completion={completion}
-            runError={runError}
-            onRunTask={() => void handleRunTask()}
-            onStopTask={handleStopTask}
-            onOpenWorkspace={() => setActiveTab('workspace')}
-          />
-        ) : activeTab === 'workspace' ? (
-          <WorkspaceView
-            rootDir={config.sandboxDir}
-            files={sandboxFiles}
-            historyContent={historyContent}
-            onRefresh={refreshSandbox}
-            onSaveHistory={handleSaveHistory}
-          />
-        ) : activeTab === 'providers' ? (
-          <ProvidersView
-            frontierModel={frontierModel}
-            structuredModel={structuredModel}
-            onChangeFrontier={setFrontierModel}
-            onChangeStructured={setStructuredModel}
-            presets={config.presets}
-            keyStatus={config.keyStatus}
-            cliSessions={cliSessions}
-            strictByok={config.strictByok}
-            byokKeys={byokKeys}
-            onOpenByokModal={() => setByokModalOpen(true)}
-            freehandWordCount={config.prompts.freehandWordCount}
-            freehandPrompt={config.prompts.freehandPrompt}
-            structuredPrompt={config.prompts.structuredPrompt}
-          />
         ) : (
-          <IsolationView
-            sandboxDir={config.sandboxDir}
-            maxRetries={maxRetries}
-          />
+          <>
+            <SessionStream
+              turns={activeSession?.turns ?? []}
+              isRunning={isRunning}
+              sandboxDir={config.sandboxDir}
+              frontierModel={frontierModel}
+              structuredModel={structuredModel}
+              needsAuthBanner={needsAuthBanner}
+              activeProviderLabel={activeProvider}
+              onOpenByokModal={() => setByokModalOpen(true)}
+              onSelectScenario={handleSelectScenario}
+              onInspectFiles={() => {
+                setInspectorTab('files');
+                setInspectorOpen(true);
+              }}
+              onInspectDiff={() => {
+                setInspectorTab('telemetry');
+                setInspectorOpen(true);
+              }}
+            />
+
+            <PromptComposer
+              task={task}
+              onTaskChange={setTask}
+              preference={preference}
+              onPreferenceChange={setPreference}
+              maxRetries={maxRetries}
+              onMaxRetriesChange={setMaxRetries}
+              routePreview={routePreview}
+              frontierModel={frontierModel}
+              structuredModel={structuredModel}
+              presets={config.presets}
+              cliSessions={cliSessions}
+              localEndpoints={localEndpoints}
+              onApplyPresetToTarget={handleApplyPresetToTarget}
+              onSelectLocalModel={handleSelectLocalModel}
+              onOpenByokModal={() => setByokModalOpen(true)}
+              isRunning={isRunning}
+              onRunTask={() => void executePrompt(task, preference)}
+              onStopTask={handleStopTask}
+            />
+          </>
         )}
-      </main>
+      </div>
+
+      {/* Right Claude Code Inspector Panel */}
+      {config && frontierModel && structuredModel && (
+        <InspectorDrawer
+          open={inspectorOpen}
+          activeTab={inspectorTab}
+          onChangeTab={setInspectorTab}
+          onClose={() => setInspectorOpen(false)}
+          latestTurn={latestTurn}
+          isRunning={isRunning}
+          activeMode={activeMode}
+          routePreview={routePreview}
+          maxRetries={maxRetries}
+          sandboxDir={config.sandboxDir}
+          selectedFilePath={selectedFilePath}
+          onSelectFilePath={setSelectedFilePath}
+          historyContent={historyContent}
+          serverReachable={serverReachable}
+          onSaveHistory={handleSaveHistory}
+          frontierModel={frontierModel}
+          structuredModel={structuredModel}
+          onChangeFrontier={setFrontierModel}
+          onChangeStructured={setStructuredModel}
+          presets={config.presets}
+          keyStatus={config.keyStatus}
+          cliSessions={cliSessions}
+          localEndpoints={localEndpoints}
+          onRefreshLocalEndpoints={refreshLocalEndpoints}
+          onSelectLocalModel={handleSelectLocalModel}
+          strictByok={config.strictByok}
+          byokKeys={byokKeys}
+          onOpenByokModal={() => setByokModalOpen(true)}
+          freehandWordCount={config.prompts.freehandWordCount}
+          freehandPrompt={config.prompts.freehandPrompt}
+          structuredPrompt={config.prompts.structuredPrompt}
+        />
+      )}
 
       <ByokAuthModal
         open={byokModalOpen}
@@ -506,6 +848,9 @@ export default function App() {
         cliSessions={cliSessions}
         onRefreshCliSessions={refreshCliSessions}
         onSelectCliSubscription={handleSelectCliSubscription}
+        localEndpoints={localEndpoints}
+        onRefreshLocalEndpoints={refreshLocalEndpoints}
+        onSelectLocalModel={handleSelectLocalModel}
       />
     </div>
   );

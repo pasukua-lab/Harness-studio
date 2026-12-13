@@ -57,18 +57,26 @@ export function validateEndpointUrl(rawUrl: string): URL {
     /^fc[0-9a-f]{2}:/i.test(host) ||
     /^fd[0-9a-f]{2}:/i.test(host);
 
-  const allowLocal = process.env.ALLOW_LOCAL_MODEL_ENDPOINTS === 'true';
+  const allowLocalExplicit = process.env.ALLOW_LOCAL_MODEL_ENDPOINTS === 'true';
+  const allowLocalBlocked = process.env.ALLOW_LOCAL_MODEL_ENDPOINTS === 'false';
+  const allowLoopback =
+    allowLocalExplicit ||
+    (process.env.NODE_ENV !== 'production' && !allowLocalBlocked);
+  const allowPrivateLan = allowLocalExplicit;
 
   if (parsed.protocol !== 'https:') {
-    if (parsed.protocol === 'http:' && allowLocal && (isLoopback || isPrivateRange)) {
+    if (
+      parsed.protocol === 'http:' &&
+      ((isLoopback && allowLoopback) || (isPrivateRange && allowPrivateLan))
+    ) {
       return parsed;
     }
     throw new Error(
-      `Endpoint URL must use https:// (to use local http:// endpoints like Ollama/vLLM, set ALLOW_LOCAL_MODEL_ENDPOINTS=true)`
+      `Endpoint URL must use https:// (to use local http:// endpoints like Ollama/vLLM in production, set ALLOW_LOCAL_MODEL_ENDPOINTS=true)`
     );
   }
 
-  if ((isLoopback || isPrivateRange) && !allowLocal) {
+  if ((isLoopback && !allowLoopback) || (isPrivateRange && !allowPrivateLan)) {
     throw new Error(
       `Private/local endpoint (${host}) requires ALLOW_LOCAL_MODEL_ENDPOINTS=true in server environment.`
     );

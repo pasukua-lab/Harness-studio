@@ -1,5 +1,7 @@
 @import "tailwindcss";
 
+@custom-variant dark (&:where(.dark, .dark *));
+
 @layer base {
   :root {
     --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
@@ -9,9 +11,14 @@
 
   html {
     font-family: var(--font-sans);
-    background-color: #f8fafc;
-    color: #0f172a;
+    background-color: #faf9f7;
+    color: #18181b;
     -webkit-font-smoothing: antialiased;
+  }
+
+  html.dark {
+    background-color: #111113;
+    color: #f4f4f5;
   }
 
   h1, h2, h3, h4 {

@@ -67,6 +67,82 @@ async function startServer() {
     res.json({ cliSessions });
   });
 
+  app.get('/api/providers/local-status', async (_req, res) => {
+    const allowLocalProbe =
+      process.env.ALLOW_LOCAL_MODEL_ENDPOINTS === 'true' ||
+      (process.env.NODE_ENV !== 'production' &&
+        process.env.ALLOW_LOCAL_MODEL_ENDPOINTS !== 'false');
+
+    if (!allowLocalProbe) {
+      res.json({ localEndpoints: [] });
+      return;
+    }
+
+    const targets = [
+      {
+        id: 'ollama',
+        label: 'Ollama',
+        baseUrl: 'http://localhost:11434/v1',
+        probeUrl: 'http://127.0.0.1:11434/api/tags',
+        parseModels: (data: unknown): string[] => {
+          const models = (data as { models?: Array<{ name?: string }> })?.models;
+          return Array.isArray(models)
+            ? models.map((m) => m.name).filter((n): n is string => Boolean(n)).slice(0, 12)
+            : [];
+        },
+      },
+      {
+        id: 'lm-studio',
+        label: 'LM Studio',
+        baseUrl: 'http://localhost:1234/v1',
+        probeUrl: 'http://127.0.0.1:1234/v1/models',
+        parseModels: (data: unknown): string[] => {
+          const items = (data as { data?: Array<{ id?: string }> })?.data;
+          return Array.isArray(items)
+            ? items.map((m) => m.id).filter((n): n is string => Boolean(n)).slice(0, 12)
+            : [];
+        },
+      },
+      {
+        id: 'llama-cpp',
+        label: 'llama.cpp Server',
+        baseUrl: 'http://localhost:8080/v1',
+        probeUrl: 'http://127.0.0.1:8080/v1/models',
+        parseModels: (data: unknown): string[] => {
+          const items = (data as { data?: Array<{ id?: string }> })?.data;
+          return Array.isArray(items)
+            ? items.map((m) => m.id).filter((n): n is string => Boolean(n)).slice(0, 12)
+            : [];
+        },
+      },
+    ];
+
+    const localEndpoints = await Promise.all(
+      targets.map(async (t) => {
+        try {
+          const r = await fetch(t.probeUrl, {
+            signal: AbortSignal.timeout(750),
+          });
+          if (!r.ok) {
+            return { id: t.id, label: t.label, baseUrl: t.baseUrl, available: false, models: [] };
+          }
+          const json = (await r.json()) as unknown;
+          return {
+            id: t.id,
+            label: t.label,
+            baseUrl: t.baseUrl,
+            available: true,
+            models: t.parseModels(json),
+          };
+        } catch {
+          return { id: t.id, label: t.label, baseUrl: t.baseUrl, available: false, models: [] };
+        }
+      })
+    );
+
+    res.json({ localEndpoints });
+  });
+
   app.post('/api/route/preview', (req, res) => {
     const task = typeof req.body?.task === 'string' ? req.body.task : '';
     const prefRaw = req.body?.preference;
