@@ -2,6 +2,50 @@
 
 Hybrid agentic coding harness and task router written in **TypeScript** (`React + TypeScript + Vite + Express`), free for public use with **Bring-Your-Own-Key (BYOK)** API keys, local `.env` configuration, and locally authenticated CLI subscriptions (**Codex CLI**, **Claude Code CLI**, **Gemini CLI**).
 
+## Architecture
+
+Harness Studio uses a dual-mode routing architecture designed around how different tiers of models perform in agentic coding loops—giving frontier models maximum autonomy while keeping smaller models reliable with strict guardrails.
+
+```text
+                        ┌──────────────────────┐
+                        │     Task Router      │
+                        │ (Model & Complexity) │
+                        └──────────┬───────────┘
+                                   │
+             ┌─────────────────────┴─────────────────────┐
+             ▼                                           ▼
+┌─────────────────────────┐                 ┌─────────────────────────┐
+│     FreeHand Mode       │                 │     Structured Mode     │
+│   (Frontier Models)     │                 │   (Mid / Small Models)  │
+├─────────────────────────┤                 ├─────────────────────────┤
+│ • Minimal runtime prompt│                 │ • Typed file/edit tools │
+│ • Single bash loop      │                 │ • Schema-enforced steps │
+│ • Self-managed context  │                 │ • Automated validation  │
+└────────────┬────────────┘                 └────────────┬────────────┘
+             │                                           │
+             │              ┌────────────────────────────┘
+             │              ▼  (Stuck / Repeated Errors)
+             │    ┌───────────────────┐
+             └───►│ Escalation Bridge │──► Hands off state to Frontier
+                  └───────────────────┘
+```
+
+### FreeHand Mode (Frontier Models)
+- Minimal runtime prompt and a single bash loop.
+- The model manages its own context and coding strategy.
+
+### Structured Mode (Mid / Small Models)
+- Typed file/edit tools and schema-enforced steps.
+- Automated validation and bounded retries help keep execution reliable.
+
+### Escalation Bridge
+- When Structured Mode gets stuck or encounters repeated errors, it packages the current task state and hands it to a frontier model.
+- The handoff should preserve the task objective, relevant context, workspace changes, tool results, validation output, and recent errors.
+
+### Task Router
+- Selects the execution mode based on model tier and task complexity.
+- Routes work to the mode whose autonomy and guardrails best fit the task.
+
 ## BYOK & Authentication Setup
 
 Harness Studio has no trial gates, paywalls, or developer-side billing barriers. You bring your own credentials using any of three supported methods:
